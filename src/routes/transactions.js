@@ -104,7 +104,9 @@ router.get("/export", limiter, async (req, res) => {
     }
 
     const csvCell = (v) => {
-      const s = String(v ?? "");
+      let s = String(v ?? "");
+      // Neutralise spreadsheet formula injection: prefix with tab if starts with = + - @ \t \r
+      if (/^[=+\-@\t\r]/.test(s)) s = `\t${s}`;
       return /[",\n]/.test(s) ? `"${s.replace(/"/g, '""')}"` : s;
     };
 

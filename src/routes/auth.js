@@ -14,6 +14,39 @@ import { config } from "../config.js";
 const router = Router();
 router.use(authLimiter);
 
+function base64url(buf) {
+  return buf.toString("base64").replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
+}
+
+function generateJWT(userId, email, userMetadata = {}) {
+  const now = Math.floor(Date.now() / 1000);
+  const header = base64url(Buffer.from(JSON.stringify({ alg: "HS256", typ: "JWT" })));
+  const payload = base64url(
+    Buffer.from(
+      JSON.stringify({
+        aud: "authenticated",
+        exp: now + 3600,
+        iat: now,
+        iss: "supabase",
+        sub: userId,
+        email,
+        phone: "",
+        app_metadata: { provider: "email", providers: ["email"] },
+        user_metadata: userMetadata,
+        role: "authenticated",
+        aal: "aal1",
+        amr: [{ method: "password", timestamp: now }],
+        session_id: crypto.randomUUID(),
+        is_anonymous: false,
+      })
+    )
+  );
+  const sig = base64url(
+    crypto.createHmac("sha256", config.JWT_SECRET).update(`${header}.${payload}`).digest()
+  );
+  return `${header}.${payload}.${sig}`;
+}
+
 const resend = new Resend(config.RESEND_API_KEY);
 
 async function recordAuditLog(userId, action, details = {}, ip = null) {
@@ -467,6 +500,12 @@ router.post("/verify-wallet", optionalAuth, async (req, res) => {
         session = signInData.session;
         user = signInData.user;
         targetUserId = user.id;
+      } else if (signInData?.user) {
+        // Sign-in succeeded but returned no session — generate JWT directly
+        user = signInData.user;
+        targetUserId = user.id;
+        const token = generateJWT(user.id, walletEmail, user.user_metadata || {});
+        session = { access_token: token, token_type: "bearer", expires_in: 3600 };
       } else {
         const { data: createData } = await supabase.auth.admin.createUser({
           email: walletEmail,
@@ -485,7 +524,12 @@ router.post("/verify-wallet", optionalAuth, async (req, res) => {
             email: walletEmail,
             password: walletPassword,
           });
-          session = retrySignIn?.session || null;
+          if (retrySignIn?.session) {
+            session = retrySignIn.session;
+          } else {
+            const token = generateJWT(user.id, walletEmail, user.user_metadata || {});
+            session = { access_token: token, token_type: "bearer", expires_in: 3600 };
+          }
         }
       }
     }

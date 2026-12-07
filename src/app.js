@@ -22,7 +22,18 @@ import membershipRouter from "./routes/membership.js";
 const app = express();
 
 app.disable("x-powered-by");
-app.use(helmet({ contentSecurityPolicy: false }));
+app.use(
+  helmet({
+    contentSecurityPolicy: {
+      directives: {
+        defaultSrc: ["'none'"],
+        connectSrc: ["'self'"],
+        frameAncestors: ["'none'"],
+      },
+    },
+    crossOriginResourcePolicy: { policy: "same-origin" },
+  })
+);
 
 const allowedOrigins = [
   config.CORS_ORIGIN,
@@ -46,6 +57,21 @@ app.use(
 );
 
 app.use(express.json({ limit: "10kb" }));
+
+// Prototype pollution guard: reject bodies that contain __proto__, constructor, or prototype keys
+app.use((req, _res, next) => {
+  if (req.body && typeof req.body === "object") {
+    const dangerous = ["__proto__", "constructor", "prototype"];
+    const hasPollution = (obj, depth = 0) => {
+      if (depth > 5 || typeof obj !== "object" || obj === null) return false;
+      return Object.keys(obj).some((k) => dangerous.includes(k) || hasPollution(obj[k], depth + 1));
+    };
+    if (hasPollution(req.body)) {
+      return _res.status(400).json({ error: "Invalid request" });
+    }
+  }
+  next();
+});
 
 app.get("/api/health", (_req, res) => {
   res.json({ ok: true });
