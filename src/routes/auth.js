@@ -7,7 +7,7 @@ import { z } from "zod";
 import { isValidPhoneNumber } from "libphonenumber-js";
 import { supabase, createAuthClient } from "../supabase.js";
 import { requireAuth, optionalAuth } from "../middleware/auth.js";
-import { authLimiter, otpSendLimiter } from "../middleware/rateLimit.js";
+import { authLimiter, otpSendLimiter, otpVerifyLimiters } from "../middleware/rateLimit.js";
 import { RESTRICTED_COUNTRY_CODES } from "../config/restricted-countries.js";
 import { config } from "../config.js";
 
@@ -49,6 +49,13 @@ function generateJWT(userId, email, userMetadata = {}) {
 
 const resend = new Resend(config.RESEND_API_KEY);
 
+// Indirection points so tests can run without Resend / a live Supabase auth client.
+export const otpMailer = { send: (message) => resend.emails.send(message) };
+export const authDeps = { createAuthClient };
+
+const OTP_COOLDOWN_MS = 60_000;
+const OTP_MAX_ATTEMPTS = 5;
+
 async function recordAuditLog(userId, action, details = {}, ip = null) {
   try {
     await supabase.from("audit_logs").insert({
@@ -81,17 +88,19 @@ async function generateUniqueUserId() {
 
 // ─── Schemas ──────────────────────────────────────────────────────────────────
 
+const passwordSchema = z
+  .string()
+  .min(8, "Password must be at least 8 characters")
+  .max(100)
+  .refine((v) => /[A-Z]/.test(v), "Password must contain an uppercase letter")
+  .refine((v) => /[a-z]/.test(v), "Password must contain a lowercase letter")
+  .refine((v) => /[0-9]/.test(v), "Password must contain a number")
+  .refine((v) => /[^A-Za-z0-9]/.test(v), "Password must contain a special character");
+
 const registerSchema = z.object({
   displayName: z.string().trim().min(2, "Name must be at least 2 characters").max(50),
   email: z.string().trim().toLowerCase().email("Invalid email address").max(254),
-  password: z
-    .string()
-    .min(8, "Password must be at least 8 characters")
-    .max(100)
-    .refine((v) => /[A-Z]/.test(v), "Password must contain an uppercase letter")
-    .refine((v) => /[a-z]/.test(v), "Password must contain a lowercase letter")
-    .refine((v) => /[0-9]/.test(v), "Password must contain a number")
-    .refine((v) => /[^A-Za-z0-9]/.test(v), "Password must contain a special character"),
+  password: passwordSchema,
   mobileNumber: z
     .string()
     .refine((v) => isValidPhoneNumber(v), "Invalid mobile number (must be E.164 format)"),
@@ -115,21 +124,116 @@ const nonceSchema = z.object({
 const verifyWalletSchema = z.object({
   address: z.string().regex(/^0x[a-fA-F0-9]{40}$/, "Invalid EVM wallet address"),
   signature: z.string().startsWith("0x", "Invalid signature format"),
-  message: z.string().optional(),
+  nonce: z.string().min(8).max(64),
+  message: z.string().min(1).max(2000),
 });
 
+const forgotPasswordSchema = z.object({
+  email: z.string().trim().toLowerCase().email("Valid email required").max(254),
+});
+
+const resetPasswordSchema = z.object({ password: passwordSchema });
+
+// "registration" is accepted as a legacy alias of "register".
+const otpTypeSchema = z
+  .enum(["register", "registration", "login", "reset"])
+  .transform((t) => (t === "registration" ? "register" : t));
+
 const otpSendSchema = z.object({
-  destination: z.string().email("Valid email required"),
-  type: z.enum(["registration", "login", "reset"]),
+  destination: z.string().trim().toLowerCase().email("Valid email required").max(254),
+  type: otpTypeSchema,
 });
 
 const otpVerifySchema = z.object({
-  destination: z.string().email("Valid email required"),
+  destination: z.string().trim().toLowerCase().email("Valid email required").max(254),
   code: z.string().length(6).regex(/^\d{6}$/, "Code must be 6 digits"),
-  type: z.string(),
+  type: otpTypeSchema,
 });
 
+// ─── OTP helpers ──────────────────────────────────────────────────────────────
+// Creates and emails a one-time code. Returns { throttled, retryAfter } when a code
+// was issued less than 60s ago; throws if the email could not be sent.
+async function issueOtp(destination, type) {
+  const { data: recentOtp } = await supabase
+    .from("email_otps")
+    .select("created_at")
+    .eq("destination", destination)
+    .eq("type", type)
+    .eq("consumed", false)
+    .gt("expires_at", new Date().toISOString())
+    .gt("created_at", new Date(Date.now() - OTP_COOLDOWN_MS).toISOString())
+    .order("created_at", { ascending: false })
+    .limit(1)
+    .maybeSingle();
+
+  if (recentOtp) {
+    const createdAt = new Date(recentOtp.created_at).getTime();
+    return {
+      throttled: true,
+      retryAfter: Math.max(1, Math.ceil((createdAt + OTP_COOLDOWN_MS - Date.now()) / 1000)),
+    };
+  }
+
+  const code = String(crypto.randomInt(100000, 999999));
+  const codeHash = await bcrypt.hash(code, 10);
+  const expiresAt = new Date(Date.now() + 10 * 60 * 1000).toISOString();
+
+  const { data: row } = await supabase
+    .from("email_otps")
+    .insert({ destination, code_hash: codeHash, type, expires_at: expiresAt })
+    .select("id")
+    .maybeSingle();
+
+  try {
+    await otpMailer.send({
+      from: config.EMAIL_FROM,
+      to: destination,
+      subject: "Your verification code",
+      html: otpEmailHtml(code),
+    });
+  } catch (err) {
+    // Free the cooldown so the user can retry immediately.
+    if (row?.id) await supabase.from("email_otps").update({ consumed: true }).eq("id", row.id);
+    throw err;
+  }
+  return { throttled: false };
+}
+
+function otpEmailHtml(code) {
+  return `
+        <!DOCTYPE html>
+        <html>
+        <head><meta charset="utf-8"></head>
+        <body style="font-family:sans-serif;background:#f9f9f9;margin:0;padding:0;">
+          <table width="100%" cellpadding="0" cellspacing="0" style="background:#f9f9f9;padding:40px 0;">
+            <tr><td align="center">
+              <table width="480" cellpadding="0" cellspacing="0" style="background:#ffffff;border-radius:8px;padding:40px;border:1px solid #e5e7eb;">
+                <tr><td>
+                  <h2 style="margin:0 0 24px;font-size:20px;color:#111827;">Verification code</h2>
+                  <p style="margin:0 0 24px;color:#374151;font-size:15px;">Use the code below to verify your identity:</p>
+                  <div style="text-align:center;margin:32px 0;">
+                    <span style="font-size:40px;font-weight:bold;letter-spacing:8px;color:#111827;font-family:monospace;">${code}</span>
+                  </div>
+                  <p style="margin:0 0 12px;color:#6b7280;font-size:13px;">This code expires in <strong>10 minutes</strong>.</p>
+                  <p style="margin:0;color:#6b7280;font-size:13px;">If you did not request this, you can safely ignore this email.</p>
+                </td></tr>
+              </table>
+            </td></tr>
+          </table>
+        </body>
+        </html>
+      `;
+}
+
 // ─── POST /api/auth/register ───────────────────────────────────────────────────
+// Always answers with the same generic body so it cannot be used to discover
+// which emails already have an account.
+const REGISTER_GENERIC = {
+  ok: true,
+  verificationRequired: true,
+  message: "If the details are valid, we sent a 6-digit verification code to your email.",
+};
+
 router.post("/register", async (req, res) => {
   const result = registerSchema.safeParse(req.body);
   if (!result.success) {
@@ -153,6 +257,7 @@ router.post("/register", async (req, res) => {
     referralCode,
   } = result.data;
 
+  let createdAuthUserId = null;
   try {
     // Check restricted country
     if (RESTRICTED_COUNTRY_CODES.includes(countryIso2)) {
@@ -162,52 +267,100 @@ router.post("/register", async (req, res) => {
     // Resolve referral
     let sponsorId = null;
     let validReferredBy = null;
-    if (referralCode && typeof referralCode === "string") {
+    if (referralCode && typeof referralCode === "string" && referralCode.trim().length > 0) {
       const cleanRef = referralCode.trim().toUpperCase();
-      const { data: referrerProfile } = await supabase
+      // Reject wildcard characters (%, _) before the case-insensitive lookup.
+      if (!/^[A-Z0-9-]{4,16}$/.test(cleanRef)) {
+        return res.status(400).json({
+          error: "Invalid referral code",
+          fields: { referralCode: "Invalid referral code" },
+        });
+      }
+      const { data: referrerProfile, error: refError } = await supabase
         .from("profiles")
         .select("id, referral_code, email")
         .ilike("referral_code", cleanRef)
         .maybeSingle();
 
-      if (referrerProfile) {
-        if (referrerProfile.email?.toLowerCase() === email.toLowerCase()) {
-          return res.status(400).json({ error: "You cannot use your own referral code" });
-        }
-        sponsorId = referrerProfile.id;
-        validReferredBy = referrerProfile.referral_code;
+      if (refError) {
+        console.error("Referral lookup error:", refError);
+        return res.status(500).json({ error: "Failed to validate referral code" });
       }
-      // Unknown referral code: silently ignored (referredBy stays null)
+
+      if (!referrerProfile) {
+        return res.status(400).json({
+          error: "Invalid referral code",
+          fields: { referralCode: "Invalid referral code" },
+        });
+      }
+
+      if (referrerProfile.email?.toLowerCase() === email.toLowerCase()) {
+        return res.status(400).json({
+          error: "You cannot use your own referral code",
+          fields: { referralCode: "You cannot use your own referral code" },
+        });
+      }
+
+      sponsorId = referrerProfile.id;
+      validReferredBy = referrerProfile.referral_code;
     }
 
-    // Create Supabase auth user
+    const uniqueUserId = await generateUniqueUserId();
+
+    // Create the auth user UNVERIFIED. The session is only possible after the OTP
+    // marks the email as confirmed.
     const { data: adminData, error: adminError } = await supabase.auth.admin.createUser({
       email,
       password,
-      email_confirm: true,
+      email_confirm: false,
       user_metadata: { display_name: displayName, referred_by: validReferredBy },
     });
 
     if (adminError) {
-      if (adminError.message?.toLowerCase().includes("already registered")) {
-        return res.status(400).json({ error: "An account with this email address already exists" });
+      const duplicate =
+        adminError.code === "email_exists" ||
+        /already (been )?registered/i.test(adminError.message || "");
+      if (duplicate) {
+        // Same response as a fresh signup; send nothing.
+        return res.status(201).json(REGISTER_GENERIC);
       }
-      console.error("createUser error:", adminError);
-      return res.status(400).json({ error: adminError.message });
+      console.error("createUser error:", adminError.message);
+      return res.status(400).json({ error: "Unable to create account. Please check your details." });
     }
 
     const userId = adminData.user.id;
+    createdAuthUserId = userId;
     const refCode = generateReferralCode();
 
-    // Insert profile (only columns that exist in the current schema)
-    await supabase.from("profiles").upsert({
+    // Insert profile (email_verified defaults to false)
+    const { error: profileError } = await supabase.from("profiles").upsert({
       id: userId,
       email,
       display_name: displayName,
+      unique_user_id: uniqueUserId,
       referral_code: refCode,
       referred_by: validReferredBy,
+      sponsor_id: sponsorId,
+      mobile_number: mobileNumber,
+      country_code: countryCode,
+      country_iso2: countryIso2,
+      country,
+      timezone,
+      is_restricted_country: false,
       status: "active",
     });
+
+    if (profileError) {
+      console.error("Profile upsert error:", profileError);
+      try {
+        await supabase.auth.admin.deleteUser(userId);
+      } catch (deleteErr) {
+        console.error("Failed to rollback auth user:", deleteErr?.message);
+      }
+      createdAuthUserId = null;
+      return res.status(500).json({ error: "Failed to create account profile" });
+    }
+    createdAuthUserId = null;
 
     // Welcome notification
     try {
@@ -223,30 +376,46 @@ router.post("/register", async (req, res) => {
 
     await recordAuditLog(userId, "auth.register", { email, referralCode: validReferredBy }, req.ip);
 
-    // Auto sign-in immediately after registration
-    let session = null;
+    // Email the verification code. A failure here is not fatal: the user can resend.
     try {
-      const authClient = createAuthClient();
-      const { data: signInData } = await authClient.auth.signInWithPassword({ email, password });
-      session = signInData?.session || null;
+      await issueOtp(email, "register");
     } catch (e) {
-      console.warn("Auto sign-in after registration failed:", e?.message);
+      console.warn("Could not send registration OTP:", e?.message);
     }
 
-    return res.status(201).json({
-      ok: true,
-      user: {
-        id: userId,
-        email,
-        displayName,
-        referralCode: refCode,
-        referredBy: validReferredBy,
-      },
-      session,
-    });
+    return res.status(201).json(REGISTER_GENERIC);
   } catch (err) {
+    if (createdAuthUserId) {
+      try {
+        await supabase.auth.admin.deleteUser(createdAuthUserId);
+      } catch (deleteErr) {
+        console.error("Failed to rollback auth user:", deleteErr?.message);
+      }
+    }
     console.error("Unexpected error in /register:", err);
     return res.status(500).json({ error: "Failed to create account" });
+  }
+});
+
+// ─── GET /api/auth/referral/:code ─────────────────────────────────────────────
+router.get("/referral/:code", async (req, res) => {
+  const raw = String(req.params.code || "").trim().toUpperCase();
+  if (!/^[A-Z0-9-]{4,16}$/.test(raw)) {
+    return res.json({ valid: false });
+  }
+  try {
+    const { data, error } = await supabase
+      .from("profiles")
+      .select("id")
+      .ilike("referral_code", raw)
+      .maybeSingle();
+    if (error) {
+      return res.status(500).json({ error: "Failed to check referral code" });
+    }
+    return res.json({ valid: Boolean(data) });
+  } catch (err) {
+    console.error("Error checking referral code:", err);
+    return res.status(500).json({ error: "Failed to check referral code" });
   }
 });
 
@@ -260,28 +429,26 @@ router.post("/login", async (req, res) => {
   const { email, password } = result.data;
 
   try {
-    const authClient = createAuthClient();
-    let { data, error } = await authClient.auth.signInWithPassword({ email, password });
-
-    // Auto-confirm if needed
-    if (error && error.message === "Email not confirmed") {
-      try {
-        const { data: userList } = await supabase.auth.admin.listUsers();
-        const found = userList?.users?.find((u) => u.email === email);
-        if (found) {
-          await supabase.auth.admin.updateUserById(found.id, { email_confirm: true });
-          const retryClient = createAuthClient();
-          const retry = await retryClient.auth.signInWithPassword({ email, password });
-          data = retry.data;
-          error = retry.error;
-        }
-      } catch (e) {
-        console.warn("Auto-confirm fallback:", e?.message);
-      }
-    }
+    const authClient = authDeps.createAuthClient();
+    const { data, error } = await authClient.auth.signInWithPassword({ email, password });
 
     if (error || !data?.session) {
-      return res.status(401).json({ error: error?.message || "Invalid credentials" });
+      // Supabase only reports "not confirmed" when the password was correct, so this
+      // does not reveal whether an arbitrary email has an account.
+      if (error?.code === "email_not_confirmed" || error?.message === "Email not confirmed") {
+        return res.status(403).json({
+          error: "Please verify your email to continue.",
+          code: "EMAIL_NOT_VERIFIED",
+        });
+      }
+      return res.status(401).json({ error: "Invalid email or password" });
+    }
+
+    if (!data.user?.email_confirmed_at) {
+      return res.status(403).json({
+        error: "Please verify your email to continue.",
+        code: "EMAIL_NOT_VERIFIED",
+      });
     }
 
     const { data: profile } = await supabase
@@ -357,45 +524,57 @@ router.get("/me", requireAuth, async (req, res) => {
   }
 });
 
-// ─── Nonce store ─────────────────────────────────────────────────────────────
-const memoryNonces = new Map();
-
-function saveNonce(address, nonce, expiresAt) {
-  memoryNonces.set(address.toLowerCase(), {
-    nonce,
-    expiresAt: new Date(expiresAt).getTime(),
-  });
-  supabase
-    .from("auth_nonces")
-    .insert({ address: address.toLowerCase(), nonce, expires_at: expiresAt })
-    .then(() => {})
-    .catch(() => {});
+// ─── Nonce store (DB-backed for multi-instance safety) ─────────────────────────
+function siweDomain() {
+  return new URL(config.FRONTEND_URL).hostname;
 }
 
-async function getAndConsumeNonce(address) {
+// The server is the only party that builds the sign-in message.
+export function buildSignInMessage({ address, nonce, issuedAt, expiresAt }) {
+  return [
+    `${siweDomain()} wants you to sign in with your Ethereum account:`,
+    address.toLowerCase(),
+    "",
+    `Sign in to ${config.BRAND_NAME}`,
+    "",
+    `URI: ${config.FRONTEND_URL}`,
+    `Version: 1`,
+    `Chain ID: ${config.CHAIN_ID}`,
+    `Nonce: ${nonce}`,
+    `Issued At: ${issuedAt}`,
+    `Expiration Time: ${expiresAt}`,
+  ].join("\n");
+}
+
+async function saveNonce(address, nonce, issuedAt, expiresAt) {
   const addr = address.toLowerCase();
-  const mem = memoryNonces.get(addr);
-  if (mem && mem.expiresAt > Date.now()) {
-    memoryNonces.delete(addr);
-    supabase.from("auth_nonces").delete().eq("address", addr).then(() => {}).catch(() => {});
-    return mem.nonce;
+  const { error } = await supabase
+    .from("auth_nonces")
+    .insert({ address: addr, nonce, created_at: issuedAt, expires_at: expiresAt });
+  if (error) {
+    throw new Error(`Failed to store nonce: ${error.message}`);
   }
+}
 
-  try {
-    const { data: nonces } = await supabase
-      .from("auth_nonces")
-      .select("*")
-      .eq("address", addr)
-      .gt("expires_at", new Date().toISOString())
-      .order("created_at", { ascending: false })
-      .limit(1);
+// Single use: atomically delete and return the nonce from the database.
+async function getAndConsumeNonce(address, submittedNonce) {
+  const addr = address.toLowerCase();
+  const { data, error } = await supabase
+    .from("auth_nonces")
+    .delete()
+    .eq("address", addr)
+    .eq("nonce", submittedNonce)
+    .select("nonce, created_at, expires_at")
+    .maybeSingle();
 
-    if (nonces && nonces.length > 0) {
-      await supabase.from("auth_nonces").delete().eq("id", nonces[0].id).catch(() => {});
-      return nonces[0].nonce;
-    }
-  } catch {}
-  return null;
+  if (error || !data) return null;
+  const expiresAt = new Date(data.expires_at).toISOString();
+  if (new Date(expiresAt).getTime() <= Date.now()) return null;
+  return {
+    nonce: data.nonce,
+    issuedAt: new Date(data.created_at).toISOString(),
+    expiresAt,
+  };
 }
 
 // ─── POST /api/auth/nonce ─────────────────────────────────────────────────────
@@ -407,57 +586,40 @@ router.post("/nonce", async (req, res) => {
 
   const address = result.data.address.toLowerCase();
   const nonce = crypto.randomUUID();
+  const issuedAt = new Date().toISOString();
   const expiresAt = new Date(Date.now() + 10 * 60 * 1000).toISOString();
 
-  saveNonce(address, nonce, expiresAt);
+  try {
+    await saveNonce(address, nonce, issuedAt, expiresAt);
+  } catch (err) {
+    console.error("Nonce save error:", err.message);
+    return res.status(500).json({ error: "Failed to generate sign-in nonce" });
+  }
 
-  const domain = new URL(config.FRONTEND_URL).hostname;
-  const issuedAt = new Date().toISOString();
-  const message = [
-    `${domain} wants you to sign in with your Ethereum account:`,
-    address,
-    "",
-    `Sign in to ${config.BRAND_NAME}`,
-    "",
-    `URI: ${config.FRONTEND_URL}`,
-    `Version: 1`,
-    `Nonce: ${nonce}`,
-    `Issued At: ${issuedAt}`,
-  ].join("\n");
-
-  return res.json({ ok: true, nonce, message });
+  const message = buildSignInMessage({ address, nonce, issuedAt, expiresAt });
+  return res.json({ ok: true, nonce, message, expiresAt });
 });
 
 // ─── POST /api/auth/verify-wallet ─────────────────────────────────────────────
 router.post("/verify-wallet", optionalAuth, async (req, res) => {
   const result = verifyWalletSchema.safeParse(req.body);
   if (!result.success) {
-    return res.status(400).json({ error: "Valid address and signature required" });
+    return res.status(400).json({ error: "Valid address, nonce, message and signature required" });
   }
 
   const address = result.data.address.toLowerCase();
-  const signature = result.data.signature;
+  const { signature, message: signedMessage, nonce } = result.data;
 
   try {
-    const activeNonce = await getAndConsumeNonce(address);
-    if (!activeNonce) {
+    const record = await getAndConsumeNonce(address, nonce);
+    if (!record) {
       return res.status(400).json({ error: "Session expired. Please request a new nonce." });
     }
 
-    // Accept either a provided message (EIP-4361) or reconstruct it
-    let expectedMessage = result.data.message;
-    if (!expectedMessage) {
-      const domain = new URL(config.FRONTEND_URL).hostname;
-      expectedMessage = [
-        `${domain} wants you to sign in with your Ethereum account:`,
-        address,
-        "",
-        `Sign in to ${config.BRAND_NAME}`,
-        "",
-        `URI: ${config.FRONTEND_URL}`,
-        `Version: 1`,
-        `Nonce: ${activeNonce}`,
-      ].join("\n");
+    // Rebuild server-side from the stored nonce/domain/expiry and require an exact match.
+    const expectedMessage = buildSignInMessage({ address, ...record });
+    if (signedMessage !== expectedMessage) {
+      return res.status(400).json({ error: "Sign-in message does not match nonce, domain or expiry" });
     }
 
     const isValid = await verifyMessage({
@@ -487,60 +649,51 @@ router.post("/verify-wallet", optionalAuth, async (req, res) => {
     let user = req.user || null;
 
     if (!targetUserId) {
-      const walletEmail = `${address}@wallet.${new URL(config.FRONTEND_URL).hostname}`;
-      const walletPassword = `WLT_${address}_${config.JWT_SECRET.slice(0, 8)}!`;
+      const walletEmail = `${address}@wallet.${siweDomain()}`;
+      let walletUserId = existingWallet?.user_id || null;
 
-      const authClient = createAuthClient();
-      const { data: signInData } = await authClient.auth.signInWithPassword({
-        email: walletEmail,
-        password: walletPassword,
-      });
-
-      if (signInData?.session) {
-        session = signInData.session;
-        user = signInData.user;
-        targetUserId = user.id;
-      } else if (signInData?.user) {
-        // Sign-in succeeded but returned no session — generate JWT directly
-        user = signInData.user;
-        targetUserId = user.id;
-        const token = generateJWT(user.id, walletEmail, user.user_metadata || {});
-        session = { access_token: token, token_type: "bearer", expires_in: 3600 };
-      } else {
-        const { data: createData } = await supabase.auth.admin.createUser({
+      if (!walletUserId) {
+        // Random password, never derived from public data and never stored by us.
+        const { data: createData, error: createErr } = await supabase.auth.admin.createUser({
           email: walletEmail,
-          password: walletPassword,
+          password: crypto.randomBytes(32).toString("base64url"),
           email_confirm: true,
           user_metadata: {
             display_name: `Wallet ${address.slice(0, 6)}...${address.slice(-4)}`,
             wallet_address: address,
           },
         });
-        if (createData?.user) {
-          user = createData.user;
-          targetUserId = user.id;
-          const retryClient = createAuthClient();
-          const { data: retrySignIn } = await retryClient.auth.signInWithPassword({
-            email: walletEmail,
-            password: walletPassword,
-          });
-          if (retrySignIn?.session) {
-            session = retrySignIn.session;
-          } else {
-            const token = generateJWT(user.id, walletEmail, user.user_metadata || {});
-            session = { access_token: token, token_type: "bearer", expires_in: 3600 };
-          }
+        if (createErr || !createData?.user) {
+          console.error("Wallet user creation failed:", createErr?.message);
+          return res.status(500).json({ error: "Failed to verify signature" });
         }
+        walletUserId = createData.user.id;
+        user = createData.user;
+      } else {
+        const { data: found } = await supabase.auth.admin.getUserById(walletUserId);
+        user = found?.user || null;
+        if (!user) return res.status(500).json({ error: "Failed to verify signature" });
       }
+
+      targetUserId = walletUserId;
+      // Signature proves ownership: issue our own session token (no password login).
+      const token = generateJWT(user.id, user.email || walletEmail, user.user_metadata || {});
+      session = { access_token: token, token_type: "bearer", expires_in: 3600 };
     }
 
     if (targetUserId) {
       try {
+        await supabase
+          .from("wallets")
+          .update({ is_primary: false })
+          .eq("user_id", targetUserId)
+          .eq("is_primary", true);
+
         await supabase.from("wallets").upsert(
           {
             user_id: targetUserId,
             address,
-            chain_id: config.CHAIN_ID || 97,
+            chain_id: config.CHAIN_ID,
             is_primary: true,
             verified_at: new Date().toISOString(),
           },
@@ -577,6 +730,8 @@ router.post("/verify-wallet", optionalAuth, async (req, res) => {
 });
 
 // ─── POST /api/auth/otp/send ──────────────────────────────────────────────────
+// Behaves the same for every address (no account lookup), so it cannot be used to
+// find out who is registered.
 router.post("/otp/send", otpSendLimiter, async (req, res) => {
   const result = otpSendSchema.safeParse(req.body);
   if (!result.success) {
@@ -586,80 +741,22 @@ router.post("/otp/send", otpSendLimiter, async (req, res) => {
   const { destination, type } = result.data;
 
   try {
-    // Check cooldown: if a non-consumed OTP was created < 60s ago, throttle
-    const cooldownWindow = new Date(Date.now() - 60_000).toISOString();
-    const { data: recentOtp } = await supabase
-      .from("email_otps")
-      .select("created_at")
-      .eq("destination", destination)
-      .eq("type", type)
-      .eq("consumed", false)
-      .gt("expires_at", new Date().toISOString())
-      .gt("created_at", cooldownWindow)
-      .order("created_at", { ascending: false })
-      .limit(1)
-      .maybeSingle();
-
-    if (recentOtp) {
-      const createdAt = new Date(recentOtp.created_at).getTime();
-      const retryAfter = Math.ceil((createdAt + 60_000 - Date.now()) / 1000);
+    const outcome = await issueOtp(destination, type);
+    if (outcome.throttled) {
       return res.status(429).json({
         error: "Please wait before requesting another code",
-        retryAfter,
+        retryAfter: outcome.retryAfter,
       });
     }
-
-    // Generate code
-    const code = String(crypto.randomInt(100000, 999999));
-    const codeHash = await bcrypt.hash(code, 10);
-    const expiresAt = new Date(Date.now() + 10 * 60 * 1000).toISOString();
-
-    await supabase.from("email_otps").insert({
-      destination,
-      code_hash: codeHash,
-      type,
-      expires_at: expiresAt,
-    });
-
-    // Send email
-    await resend.emails.send({
-      from: config.EMAIL_FROM,
-      to: destination,
-      subject: "Your verification code",
-      html: `
-        <!DOCTYPE html>
-        <html>
-        <head><meta charset="utf-8"></head>
-        <body style="font-family:sans-serif;background:#f9f9f9;margin:0;padding:0;">
-          <table width="100%" cellpadding="0" cellspacing="0" style="background:#f9f9f9;padding:40px 0;">
-            <tr><td align="center">
-              <table width="480" cellpadding="0" cellspacing="0" style="background:#ffffff;border-radius:8px;padding:40px;border:1px solid #e5e7eb;">
-                <tr><td>
-                  <h2 style="margin:0 0 24px;font-size:20px;color:#111827;">Verification code</h2>
-                  <p style="margin:0 0 24px;color:#374151;font-size:15px;">Use the code below to verify your identity:</p>
-                  <div style="text-align:center;margin:32px 0;">
-                    <span style="font-size:40px;font-weight:bold;letter-spacing:8px;color:#111827;font-family:monospace;">${code}</span>
-                  </div>
-                  <p style="margin:0 0 12px;color:#6b7280;font-size:13px;">This code expires in <strong>10 minutes</strong>.</p>
-                  <p style="margin:0;color:#6b7280;font-size:13px;">If you did not request this, you can safely ignore this email.</p>
-                </td></tr>
-              </table>
-            </td></tr>
-          </table>
-        </body>
-        </html>
-      `,
-    });
-
     return res.json({ success: true, expiresIn: 600 });
   } catch (err) {
-    console.error("Error in /otp/send:", err);
+    console.error("Error in /otp/send:", err?.message);
     return res.status(500).json({ error: "Failed to send verification code" });
   }
 });
 
 // ─── POST /api/auth/otp/verify ─────────────────────────────────────────────────
-router.post("/otp/verify", async (req, res) => {
+router.post("/otp/verify", ...otpVerifyLimiters, async (req, res) => {
   const result = otpVerifySchema.safeParse(req.body);
   if (!result.success) {
     return res.status(400).json({ error: result.error.issues[0]?.message || "Invalid input" });
@@ -683,40 +780,64 @@ router.post("/otp/verify", async (req, res) => {
       return res.status(400).json({ error: "No active OTP found. Please request a new code." });
     }
 
-    // Increment attempts
+    // Count this attempt, then lock the code once the limit is exceeded
     const newAttempts = otp.attempts + 1;
-    await supabase
-      .from("email_otps")
-      .update({ attempts: newAttempts })
-      .eq("id", otp.id);
+    await supabase.from("email_otps").update({ attempts: newAttempts }).eq("id", otp.id);
 
-    if (newAttempts > 5) {
+    if (newAttempts > OTP_MAX_ATTEMPTS) {
       await supabase.from("email_otps").update({ consumed: true }).eq("id", otp.id);
       return res.status(429).json({ error: "Too many attempts. Please request a new code." });
     }
 
     const match = await bcrypt.compare(code, otp.code_hash);
     if (!match) {
-      const attemptsRemaining = 5 - newAttempts;
-      return res.status(400).json({ error: "Invalid code", attemptsRemaining });
+      return res
+        .status(400)
+        .json({ error: "Invalid code", attemptsRemaining: OTP_MAX_ATTEMPTS - newAttempts });
+    }
+
+    if (type === "register") {
+      // Profiles share their id with the auth user, so this is an exact lookup (no listUsers).
+      const { data: profile } = await supabase
+        .from("profiles")
+        .select("id")
+        .eq("email", destination)
+        .maybeSingle();
+      if (!profile) {
+        return res.status(400).json({ error: "No active OTP found. Please request a new code." });
+      }
+
+      const { error: confirmError } = await supabase.auth.admin.updateUserById(profile.id, {
+        email_confirm: true,
+      });
+      if (confirmError) {
+        console.error("Could not confirm email:", confirmError.message);
+        return res.status(500).json({ error: "Failed to verify code" });
+      }
+      await supabase
+        .from("profiles")
+        .update({ email_verified: true, email_verified_at: new Date().toISOString() })
+        .eq("id", profile.id);
+      await recordAuditLog(profile.id, "auth.email_verified", { email: destination }, req.ip);
     }
 
     await supabase.from("email_otps").update({ consumed: true }).eq("id", otp.id);
     return res.json({ verified: true });
   } catch (err) {
-    console.error("Error in /otp/verify:", err);
+    console.error("Error in /otp/verify:", err?.message);
     return res.status(500).json({ error: "Failed to verify code" });
   }
 });
 
 // ─── POST /api/auth/forgot-password ───────────────────────────────────────────
 router.post("/forgot-password", async (req, res) => {
-  const { email } = req.body;
-  if (!email || typeof email !== "string") {
-    return res.status(400).json({ error: "Email is required" });
+  const parsed = forgotPasswordSchema.safeParse(req.body);
+  if (!parsed.success) {
+    return res.status(400).json({ error: "A valid email is required" });
   }
+  const { email } = parsed.data;
   try {
-    const { error } = await supabase.auth.resetPasswordForEmail(email.trim().toLowerCase(), {
+    const { error } = await supabase.auth.resetPasswordForEmail(email, {
       redirectTo: `${config.FRONTEND_URL}/reset-password`,
     });
     if (error) {
@@ -725,7 +846,7 @@ router.post("/forgot-password", async (req, res) => {
         return res.status(429).json({ error: "Too many reset requests. Please wait before trying again." });
       }
     }
-    await recordAuditLog(null, "auth.forgot_password", { email: email.trim().toLowerCase() }, req.ip);
+    await recordAuditLog(null, "auth.forgot_password", { email }, req.ip);
     return res.json({
       ok: true,
       message: "If an account with that email exists, you will receive a reset link shortly.",
@@ -738,14 +859,15 @@ router.post("/forgot-password", async (req, res) => {
 
 // ─── POST /api/auth/reset-password ────────────────────────────────────────────
 router.post("/reset-password", requireAuth, async (req, res) => {
-  const { password } = req.body;
-  if (!password || password.length < 8) {
-    return res.status(400).json({ error: "Password must be at least 8 characters" });
+  const parsed = resetPasswordSchema.safeParse(req.body);
+  if (!parsed.success) {
+    return res.status(400).json({ error: parsed.error.issues[0]?.message || "Invalid password" });
   }
+  const { password } = parsed.data;
   try {
     const { error } = await supabase.auth.admin.updateUserById(req.user.id, { password });
     if (error) {
-      return res.status(400).json({ error: error.message || "Failed to update password" });
+      return res.status(400).json({ error: "Failed to update password" });
     }
     await recordAuditLog(req.user.id, "auth.reset_password", {}, req.ip);
     return res.json({ ok: true, message: "Password updated successfully" });

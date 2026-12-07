@@ -22,6 +22,11 @@ import membershipRouter from "./routes/membership.js";
 const app = express();
 
 app.disable("x-powered-by");
+// TRUST_PROXY: "" (off), a hop count ("1"), "true"/"false", or an IP/CIDR list.
+if (config.TRUST_PROXY) {
+  const tp = config.TRUST_PROXY.trim();
+  app.set("trust proxy", tp === "true" ? true : tp === "false" ? false : /^\d+$/.test(tp) ? Number(tp) : tp);
+}
 app.use(
   helmet({
     contentSecurityPolicy: {
@@ -35,17 +40,16 @@ app.use(
   })
 );
 
+const isDev = config.NODE_ENV === "development";
 const allowedOrigins = [
   config.CORS_ORIGIN,
-  "http://localhost:5173",
-  "http://localhost:8080",
-  "http://localhost:3000",
+  ...(isDev ? ["http://localhost:5173", "http://localhost:8080", "http://localhost:3000"] : []),
 ].filter(Boolean);
 
 app.use(
   cors({
     origin: (origin, callback) => {
-      if (!origin || allowedOrigins.includes(origin) || origin.startsWith("http://localhost:")) {
+      if (!origin || allowedOrigins.includes(origin) || (isDev && origin.startsWith("http://localhost:"))) {
         return callback(null, true);
       }
       return callback(null, false);

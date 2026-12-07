@@ -1,7 +1,8 @@
 import { Router } from "express";
 import { z } from "zod";
 import { supabase } from "../../supabase.js";
-import { adminLimiter, parseFieldErrors } from "./_helpers.js";
+import { decimal, units } from "../../lib/amounts.js";
+import { adminLimiter, MAX_LIMIT, parseFieldErrors } from "./_helpers.js";
 
 const router = Router();
 const limiter = adminLimiter(30);
@@ -10,139 +11,129 @@ const querySchema = z.object({
   type: z.enum(["users", "transactions", "staking", "referrals"]),
   from: z.string().datetime({ offset: true }).optional(),
   to: z.string().datetime({ offset: true }).optional(),
+  page: z.coerce.number().int().min(1).default(1),
+  limit: z.coerce.number().int().min(1).max(MAX_LIMIT).default(50),
 });
 
-function dateOnly(iso) {
-  return iso.slice(0, 10);
-}
+async function buildUsersReport(from, to, page, limit) {
+  const offset = (page - 1) * limit;
+  let rowsQuery = supabase
+    .from("profiles")
+    .select("id, created_at, status, kyc_status, country_iso2", { count: "exact" })
+    .neq("role", "admin")
+    .order("created_at", { ascending: false })
+    .range(offset, offset + limit - 1);
+  if (from) rowsQuery = rowsQuery.gte("created_at", from);
+  if (to) rowsQuery = rowsQuery.lte("created_at", to);
 
-function groupByDay(rows, dateField) {
-  const counts = {};
-  for (const row of rows) {
-    const day = dateOnly(row[dateField]);
-    counts[day] = (counts[day] ?? 0) + 1;
-  }
-  return Object.entries(counts)
-    .map(([date, count]) => ({ date, count }))
-    .sort((a, b) => a.date.localeCompare(b.date));
-}
+  const [aggRes, rowsRes] = await Promise.all([
+    supabase.rpc("admin_report_users", { p_from: from ?? null, p_to: to ?? null }),
+    rowsQuery,
+  ]);
+  if (aggRes.error) throw aggRes.error;
+  if (rowsRes.error) throw rowsRes.error;
 
-async function buildUsersReport(from, to) {
-  let query = supabase.from("profiles").select("id, created_at, status, kyc_status, country_iso2").neq("role", "admin");
-  if (from) query = query.gte("created_at", from);
-  if (to) query = query.lte("created_at", to);
-
-  const { data, error } = await query;
-  if (error) throw error;
-
-  const rows = data ?? [];
-  const byStatus = {};
-  const byKycStatus = {};
-  const byCountry = {};
-  for (const row of rows) {
-    byStatus[row.status] = (byStatus[row.status] ?? 0) + 1;
-    byKycStatus[row.kyc_status] = (byKycStatus[row.kyc_status] ?? 0) + 1;
-    if (row.country_iso2) byCountry[row.country_iso2] = (byCountry[row.country_iso2] ?? 0) + 1;
-  }
-
+  const agg = aggRes.data ?? {};
+  const total = rowsRes.count ?? Number(agg.total ?? 0);
   return {
-    total: rows.length,
-    byStatus,
-    byKycStatus,
-    byCountry,
-    signupsByDay: groupByDay(rows, "created_at"),
-    rows,
+    total: Number(agg.total ?? total),
+    byStatus: agg.byStatus ?? {},
+    byKycStatus: agg.byKycStatus ?? {},
+    byCountry: agg.byCountry ?? {},
+    signupsByDay: agg.signupsByDay ?? [],
+    rows: rowsRes.data ?? [],
+    pagination: { page, limit, total, totalPages: Math.ceil(total / limit) },
   };
 }
 
-async function buildTransactionsReport(from, to) {
-  let query = supabase.from("transactions").select("id, created_at, type, status, amount, symbol, usd_value");
-  if (from) query = query.gte("created_at", from);
-  if (to) query = query.lte("created_at", to);
+async function buildTransactionsReport(from, to, page, limit) {
+  const offset = (page - 1) * limit;
+  let rowsQuery = supabase
+    .from("transactions")
+    .select("id, created_at, type, status, amount, symbol, usd_value", { count: "exact" })
+    .order("created_at", { ascending: false })
+    .range(offset, offset + limit - 1);
+  if (from) rowsQuery = rowsQuery.gte("created_at", from);
+  if (to) rowsQuery = rowsQuery.lte("created_at", to);
 
-  const { data, error } = await query;
-  if (error) throw error;
+  const [aggRes, rowsRes] = await Promise.all([
+    supabase.rpc("admin_report_transactions", { p_from: from ?? null, p_to: to ?? null }),
+    rowsQuery,
+  ]);
+  if (aggRes.error) throw aggRes.error;
+  if (rowsRes.error) throw rowsRes.error;
 
-  const rows = data ?? [];
-  const byType = {};
-  const byStatus = {};
-  let totalVolumeUsd = 0;
-  for (const row of rows) {
-    byType[row.type] = (byType[row.type] ?? 0) + 1;
-    byStatus[row.status] = (byStatus[row.status] ?? 0) + 1;
-    if (row.status === "confirmed") totalVolumeUsd += Number(row.usd_value ?? 0);
-  }
-
+  const agg = aggRes.data ?? {};
+  const total = rowsRes.count ?? Number(agg.total ?? 0);
   return {
-    total: rows.length,
-    totalVolumeUsd: totalVolumeUsd.toFixed(2),
-    byType,
-    byStatus,
-    volumeByDay: groupByDay(rows, "created_at"),
-    rows,
+    total: Number(agg.total ?? total),
+    totalVolumeUsd: decimal(units(agg.totalVolumeUsd ?? "0"), 2),
+    byType: agg.byType ?? {},
+    byStatus: agg.byStatus ?? {},
+    volumeByDay: agg.volumeByDay ?? [],
+    rows: rowsRes.data ?? [],
+    pagination: { page, limit, total, totalPages: Math.ceil(total / limit) },
   };
 }
 
-async function buildStakingReport(from, to) {
-  let query = supabase.from("staking_positions").select("id, created_at, lock_days, amount, earned, status");
-  if (from) query = query.gte("created_at", from);
-  if (to) query = query.lte("created_at", to);
+async function buildStakingReport(from, to, page, limit) {
+  const offset = (page - 1) * limit;
+  let rowsQuery = supabase
+    .from("staking_positions")
+    .select("id, created_at, lock_days, amount, earned, status", { count: "exact" })
+    .order("created_at", { ascending: false })
+    .range(offset, offset + limit - 1);
+  if (from) rowsQuery = rowsQuery.gte("created_at", from);
+  if (to) rowsQuery = rowsQuery.lte("created_at", to);
 
-  const { data, error } = await query;
-  if (error) throw error;
+  const [aggRes, rowsRes] = await Promise.all([
+    supabase.rpc("admin_report_staking", { p_from: from ?? null, p_to: to ?? null }),
+    rowsQuery,
+  ]);
+  if (aggRes.error) throw aggRes.error;
+  if (rowsRes.error) throw rowsRes.error;
 
-  const rows = data ?? [];
-  const byLockDays = {};
-  const byStatus = {};
-  let totalStaked = 0;
-  let totalEarned = 0;
-  for (const row of rows) {
-    byLockDays[row.lock_days] = (byLockDays[row.lock_days] ?? 0) + 1;
-    byStatus[row.status] = (byStatus[row.status] ?? 0) + 1;
-    totalStaked += Number(row.amount ?? 0);
-    totalEarned += Number(row.earned ?? 0);
-  }
-
+  const agg = aggRes.data ?? {};
+  const total = rowsRes.count ?? Number(agg.total ?? 0);
   return {
-    total: rows.length,
-    totalStaked: totalStaked.toFixed(4),
-    totalEarned: totalEarned.toFixed(4),
-    byLockDays,
-    byStatus,
-    positionsByDay: groupByDay(rows, "created_at"),
-    rows,
+    total: Number(agg.total ?? total),
+    totalStaked: decimal(units(agg.totalStaked ?? "0"), 4),
+    totalEarned: decimal(units(agg.totalEarned ?? "0"), 4),
+    byLockDays: agg.byLockDays ?? {},
+    byStatus: agg.byStatus ?? {},
+    positionsByDay: agg.positionsByDay ?? [],
+    rows: rowsRes.data ?? [],
+    pagination: { page, limit, total, totalPages: Math.ceil(total / limit) },
   };
 }
 
-async function buildReferralsReport(from, to) {
-  let query = supabase.from("profiles").select("id, created_at, sponsor_id, display_name, email").neq("role", "admin").not("sponsor_id", "is", null);
-  if (from) query = query.gte("created_at", from);
-  if (to) query = query.lte("created_at", to);
+async function buildReferralsReport(from, to, page, limit) {
+  const offset = (page - 1) * limit;
+  let rowsQuery = supabase
+    .from("profiles")
+    .select("id, created_at, sponsor_id, display_name, email", { count: "exact" })
+    .neq("role", "admin")
+    .not("sponsor_id", "is", null)
+    .order("created_at", { ascending: false })
+    .range(offset, offset + limit - 1);
+  if (from) rowsQuery = rowsQuery.gte("created_at", from);
+  if (to) rowsQuery = rowsQuery.lte("created_at", to);
 
-  const { data, error } = await query;
-  if (error) throw error;
+  const [aggRes, rowsRes] = await Promise.all([
+    supabase.rpc("admin_report_referrals", { p_from: from ?? null, p_to: to ?? null }),
+    rowsQuery,
+  ]);
+  if (aggRes.error) throw aggRes.error;
+  if (rowsRes.error) throw rowsRes.error;
 
-  const rows = data ?? [];
-  const bySponsor = {};
-  for (const row of rows) {
-    bySponsor[row.sponsor_id] = (bySponsor[row.sponsor_id] ?? 0) + 1;
-  }
-
-  const sponsorIds = Object.keys(bySponsor);
-  let topReferrers = [];
-  if (sponsorIds.length > 0) {
-    const { data: sponsors } = await supabase.from("profiles").select("id, display_name, email").in("id", sponsorIds);
-    topReferrers = (sponsors ?? [])
-      .map((s) => ({ id: s.id, name: s.display_name ?? s.email, count: bySponsor[s.id] ?? 0 }))
-      .sort((a, b) => b.count - a.count)
-      .slice(0, 20);
-  }
-
+  const agg = aggRes.data ?? {};
+  const total = rowsRes.count ?? Number(agg.total ?? 0);
   return {
-    total: rows.length,
-    topReferrers,
-    referralsByDay: groupByDay(rows, "created_at"),
-    rows,
+    total: Number(agg.total ?? total),
+    topReferrers: agg.topReferrers ?? [],
+    referralsByDay: agg.referralsByDay ?? [],
+    rows: rowsRes.data ?? [],
+    pagination: { page, limit, total, totalPages: Math.ceil(total / limit) },
   };
 }
 
@@ -152,14 +143,14 @@ router.get("/", limiter, async (req, res) => {
   if (!parsed.success) {
     return res.status(400).json({ error: "Invalid query parameters", fields: parseFieldErrors(parsed.error) });
   }
-  const { type, from, to } = parsed.data;
+  const { type, from, to, page, limit } = parsed.data;
 
   try {
     let report;
-    if (type === "users") report = await buildUsersReport(from, to);
-    else if (type === "transactions") report = await buildTransactionsReport(from, to);
-    else if (type === "staking") report = await buildStakingReport(from, to);
-    else report = await buildReferralsReport(from, to);
+    if (type === "users") report = await buildUsersReport(from, to, page, limit);
+    else if (type === "transactions") report = await buildTransactionsReport(from, to, page, limit);
+    else if (type === "staking") report = await buildStakingReport(from, to, page, limit);
+    else report = await buildReferralsReport(from, to, page, limit);
 
     return res.json({ ok: true, type, from: from ?? null, to: to ?? null, report });
   } catch (err) {

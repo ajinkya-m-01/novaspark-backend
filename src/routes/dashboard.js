@@ -1,6 +1,8 @@
 import { Router } from "express";
 import rateLimit from "express-rate-limit";
 import { supabase } from "../supabase.js";
+import { decimal, units } from "../lib/amounts.js";
+import { getUserBalance } from "../lib/user-panel.js";
 
 const router = Router();
 
@@ -16,25 +18,13 @@ const limiter = rateLimit({
 router.get("/", limiter, async (req, res) => {
   const userId = req.user.id;
   try {
-    // Fetch referral code first so we can count referrals by code
-    const { data: profile } = await supabase
-      .from("profiles")
-      .select("referral_code")
-      .eq("id", userId)
-      .maybeSingle();
-
-    const referralCode = profile?.referral_code ?? null;
-
     const [
       walletResult,
-      stakingResult,
-      rewardsResult,
-      referralsResult,
+      statsResult,
       txResult,
       announcementsResult,
-      unreadResult,
+      balance,
     ] = await Promise.all([
-      // 1. Primary wallet address
       supabase
         .from("wallets")
         .select("address")
@@ -42,29 +32,8 @@ router.get("/", limiter, async (req, res) => {
         .eq("is_primary", true)
         .maybeSingle(),
 
-      // 2. Active staking positions
-      supabase
-        .from("staking_positions")
-        .select("amount")
-        .eq("user_id", userId)
-        .eq("status", "active"),
+      supabase.rpc("get_user_dashboard_stats", { p_user_id: userId }),
 
-      // 3. Claimable rewards
-      supabase
-        .from("rewards")
-        .select("amount")
-        .eq("user_id", userId)
-        .eq("status", "claimable"),
-
-      // 4. Referrals (by referral code)
-      referralCode
-        ? supabase
-            .from("profiles")
-            .select("id, status", { count: "exact" })
-            .eq("referred_by", referralCode)
-        : Promise.resolve({ data: [], count: 0, error: null }),
-
-      // 5. Last 4 transactions
       supabase
         .from("transactions")
         .select("*")
@@ -72,7 +41,6 @@ router.get("/", limiter, async (req, res) => {
         .order("created_at", { ascending: false })
         .limit(4),
 
-      // 6. Pinned-first published announcements
       supabase
         .from("announcements")
         .select("id, title, body, type, is_pinned, published_at")
@@ -81,42 +49,35 @@ router.get("/", limiter, async (req, res) => {
         .order("published_at", { ascending: false })
         .limit(3),
 
-      // 7. Unread notification count
-      supabase
-        .from("notifications")
-        .select("id", { count: "exact", head: true })
-        .eq("user_id", userId)
-        .eq("read", false),
+      getUserBalance(supabase, userId),
     ]);
 
-    const activePositions = stakingResult.data ?? [];
-    const totalStaked = activePositions.reduce((sum, p) => sum + Number(p.amount), 0);
+    if (statsResult.error) {
+      throw statsResult.error;
+    }
 
-    const claimableTotal = (rewardsResult.data ?? []).reduce(
-      (sum, r) => sum + Number(r.amount),
-      0,
-    );
-
-    const allReferrals = referralsResult.data ?? [];
-    const verified = allReferrals.filter((r) => r.status === "active").length;
-    const total = referralsResult.count ?? allReferrals.length;
+    const stats = statsResult.data ?? {};
+    const totalReferrals = Number(stats.referrals_total ?? 0);
+    const verifiedReferrals = Number(stats.referrals_verified ?? 0);
 
     return res.json({
       ok: true,
       dashboard: {
         walletAddress: walletResult.data?.address ?? null,
-        tokenBalance: "0",
-        stakedBalance: totalStaked.toFixed(4),
-        activePositions: activePositions.length,
-        claimableRewards: claimableTotal.toFixed(4),
+        tokenBalance: balance.available,
+        heldBalance: balance.held,
+        balance,
+        stakedBalance: decimal(units(stats.staked_balance ?? "0"), 4),
+        activePositions: Number(stats.active_positions ?? 0),
+        claimableRewards: decimal(units(stats.claimable_rewards ?? "0"), 4),
         referrals: {
-          total,
-          verified,
-          pending: total - verified,
+          total: totalReferrals,
+          verified: verifiedReferrals,
+          pending: Math.max(0, totalReferrals - verifiedReferrals),
         },
         recentTransactions: txResult.data ?? [],
         announcements: announcementsResult.data ?? [],
-        unreadNotifications: unreadResult.count ?? 0,
+        unreadNotifications: Number(stats.unread_notifications ?? 0),
       },
     });
   } catch (err) {

@@ -2,10 +2,11 @@ import { Router } from "express";
 import rateLimit from "express-rate-limit";
 import { z } from "zod";
 import { supabase } from "../supabase.js";
+import { decimal, units } from "../lib/amounts.js";
+import { checked, validate, empty, pagination, userLimiter } from "../lib/user-panel.js";
 
-import { checked, validate, empty, userLimiter } from "../lib/user-panel.js";
 const router = Router();
-router.use(userLimiter(30,60_000));
+router.use(userLimiter(30, 60_000));
 
 const limiter = rateLimit({
   windowMs: 60_000,
@@ -41,45 +42,40 @@ router.get("/", limiter, async (req, res, next) => {
   const userId = req.user.id;
   try {
     validate(empty, req.query);
-    const [positionsResult, rewardsResult, configResult, globalResult] = await Promise.all([
+    const [positionsResult, configResult, summaryResult] = await Promise.all([
       supabase
         .from("staking_positions")
         .select("*")
         .eq("user_id", userId)
-        .order("created_at", { ascending: false }),
-      supabase
-        .from("rewards")
-        .select("amount, status")
-        .eq("user_id", userId)
-        .in("status", ["claimable", "claimed"]),
-      supabase.from("staking_config").select("*").eq("is_active",true).order("lock_days"),
-      supabase.from("staking_positions").select("amount").in("status",["active","unlocked"]),
+        .order("created_at", { ascending: false })
+        .limit(50),
+      supabase.from("staking_config").select("*").eq("is_active", true).order("lock_days"),
+      supabase.rpc("get_staking_summary", { p_user_id: userId }),
     ]);
 
-    [positionsResult,rewardsResult,configResult,globalResult].forEach(checked);
+    [positionsResult, configResult, summaryResult].forEach(checked);
     const positions = positionsResult.data ?? [];
-    const rewards = rewardsResult.data ?? [];
+    const rawSummary = summaryResult.data;
+    const s = rawSummary && typeof rawSummary === "object" ? rawSummary : {};
 
-    const activePositions = positions.filter((p) => ["active","unlocked"].includes(p.status));
-    const totalStaked = activePositions.reduce((sum, p) => sum + Number(p.amount), 0);
-    const totalEarned = positions.reduce((sum, p) => sum + Number(p.earned), 0);
-    const pendingRewards = rewards
-      .filter((r) => r.status === "claimable")
-      .reduce((sum, r) => sum + Number(r.amount), 0);
+    const totalPoolStaked = decimal(units(s.total_pool_staked ?? "0"), 4);
+    const totalStaked = decimal(units(s.user_total_staked ?? "0"), 4);
+    const totalEarned = decimal(units(s.user_total_earned ?? "0"), 4);
+    const pendingRewards = decimal(units(s.user_pending_rewards ?? "0"), 4);
 
     return res.json({
       ok: true,
       positions,
       availableBalance: "0",
-      rewardsPoolBalance: String(pendingRewards),
+      rewardsPoolBalance: pendingRewards,
       lockOptions: configResult.data ?? [],
-      totalPoolStaked: String((globalResult.data ?? []).reduce((sum,p)=>sum+Number(p.amount),0)),
+      totalPoolStaked,
       contractConfigured: false,
       summary: {
-        totalStaked: totalStaked.toFixed(4),
-        activePositions: activePositions.length,
-        totalEarned: totalEarned.toFixed(4),
-        pendingRewards: pendingRewards.toFixed(4),
+        totalStaked,
+        activePositions: Number(s.user_active_positions ?? 0),
+        totalEarned,
+        pendingRewards,
       },
     });
   } catch (err) {
@@ -90,27 +86,41 @@ router.get("/", limiter, async (req, res, next) => {
 // ─── GET /api/user/staking/positions ───────────────────────────────────────────
 router.get("/positions", limiter, async (req, res) => {
   const userId = req.user.id;
-  const parsedQuery=z.object({status:z.enum(["active","unlocked","claimed","cancelled"]).optional()}).strict().safeParse(req.query);
-  if(!parsedQuery.success)return res.status(400).json({error:"Invalid query parameters"});
-  const status = parsedQuery.data.status;
+  const parsedQuery = z
+    .object({
+      status: z.enum(["active", "unlocked", "claimed", "cancelled"]).optional(),
+      page: pagination.page,
+      limit: pagination.limit,
+    })
+    .strict()
+    .safeParse(req.query);
+  if (!parsedQuery.success) return res.status(400).json({ error: "Invalid query parameters" });
+  const { status, page, limit } = parsedQuery.data;
+  const offset = (page - 1) * limit;
 
   try {
     let query = supabase
       .from("staking_positions")
-      .select("*")
+      .select("*", { count: "exact" })
       .eq("user_id", userId)
-      .order("created_at", { ascending: false });
+      .order("created_at", { ascending: false })
+      .range(offset, offset + limit - 1);
 
-    if (status && ["active", "unlocked", "claimed", "cancelled"].includes(status)) {
+    if (status) {
       query = query.eq("status", status);
     }
 
-    const { data: positions, error } = await query;
+    const { data: positions, count, error } = await query;
     if (error) {
       return res.status(500).json({ error: "Failed to fetch positions" });
     }
 
-    return res.json({ ok: true, positions: positions ?? [] });
+    const total = count ?? 0;
+    return res.json({
+      ok: true,
+      positions: positions ?? [],
+      pagination: { page, limit, total, totalPages: Math.ceil(total / limit) },
+    });
   } catch (err) {
     console.error("Positions GET error:", err);
     return res.status(500).json({ error: "Failed to fetch positions" });

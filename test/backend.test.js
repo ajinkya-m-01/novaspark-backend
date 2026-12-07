@@ -1,13 +1,59 @@
-import test from "node:test";
+/**
+ * LIVE-ONLY integration tests. Everything named "Live API..." talks to a real server and a
+ * REAL Supabase project (creates auth users, profiles, rows). They are SKIPPED unless
+ * RUN_LIVE_TESTS=1 and are NOT part of `npm test` / `npm run test:unit`.
+ *   RUN_LIVE_TESTS=1 npm run test:live      (use a throwaway Supabase project, never production)
+ * The pure validator tests below always run.
+ *
+ * Registration no longer returns a session (email must be verified first), so the helper
+ * below pre-verifies each new user through the admin API and then signs in, returning the
+ * login payload in the shape the tests expect ({ session, user, profile }).
+ */
+import baseTest from "node:test";
 import assert from "node:assert/strict";
 import { privateKeyToAccount, generatePrivateKey } from "viem/accounts";
 import { contactSchema, subscribeSchema } from "../src/validators.js";
 import { supabase } from "../src/supabase.js";
 
+const LIVE = process.env.RUN_LIVE_TESTS === "1";
+const test = (name, fn) =>
+  LIVE || !name.startsWith("Live API")
+    ? baseTest(name, fn)
+    : baseTest(name, { skip: "live-only: set RUN_LIVE_TESTS=1 (uses a real Supabase project)" }, fn);
+
+const realFetch = globalThis.fetch;
+// Shadows the global fetch inside this file: a successful POST /api/auth/register is followed
+// by an admin email-confirm and a password login, and that login response is returned instead.
+async function fetch(url, opts = {}) {
+  const res = await realFetch(url, opts);
+  if (!String(url).endsWith("/api/auth/register") || (opts.method || "GET") !== "POST" || res.status !== 201) return res;
+  let creds;
+  try {
+    creds = JSON.parse(opts.body);
+  } catch {
+    return res;
+  }
+  if (!creds?.email || !creds?.password) return res;
+  const email = String(creds.email).trim().toLowerCase();
+  const { data: profile } = await supabase.from("profiles").select("id").eq("email", email).maybeSingle();
+  if (!profile) return res;
+  await supabase.auth.admin.updateUserById(profile.id, { email_confirm: true });
+  await supabase
+    .from("profiles")
+    .update({ email_verified: true, email_verified_at: new Date().toISOString() })
+    .eq("id", profile.id);
+  const login = await realFetch(new URL("/api/auth/login", url), {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ email, password: creds.password }),
+  });
+  return login.status === 200 ? new Response(await login.text(), { status: 201, headers: login.headers }) : res;
+}
+
 const BASE = process.env.TEST_BASE_URL || "http://localhost:4000";
 
 async function registerUser(label) {
-  const email = `${label}_${Date.now()}@novaspark.io`;
+  const email = `${label}_${Date.now()}@example.com`;
   const reg = await (
     await fetch(`${BASE}/api/auth/register`, {
       method: "POST",
@@ -58,7 +104,7 @@ test("Validators: contactSchema rejects missing fields and short message", () =>
 });
 
 test("Validators: subscribeSchema validates email properly", () => {
-  assert.equal(subscribeSchema.safeParse({ email: "user@novaspark.io" }).success, true);
+  assert.equal(subscribeSchema.safeParse({ email: "user@example.com" }).success, true);
   assert.equal(subscribeSchema.safeParse({ email: "bad-email" }).success, false);
 });
 
@@ -124,6 +170,7 @@ test("Live API: Cryptographic signature verification via personal_sign", async (
     body: JSON.stringify({
       address: account.address,
       signature: signature,
+      nonce: nonceData.nonce,
       message: nonceData.message,
     }),
   });
@@ -157,6 +204,7 @@ test("Live API: Invalid signature is rejected", async () => {
     body: JSON.stringify({
       address: account.address,
       signature: badSignature,
+      nonce: nonceData.nonce,
       message: nonceData.message,
     }),
   });
@@ -167,7 +215,7 @@ test("Live API: Invalid signature is rejected", async () => {
 });
 
 test("Live API & Supabase: Registration, Login, and Profile Lifecycle", async () => {
-  const email = `test_runner_${Date.now()}@novaspark.io`;
+  const email = `test_runner_${Date.now()}@example.com`;
   const password = "Password123!Secure";
   const displayName = "E2E Test Runner";
 
@@ -239,6 +287,7 @@ test("Live API & Supabase: Registration, Login, and Profile Lifecycle", async ()
     body: JSON.stringify({
       address: account.address,
       signature: signature,
+      nonce: nonceData.nonce,
       message: nonceData.message,
     }),
   });
@@ -283,6 +332,7 @@ test("Live API & Supabase: 1-Click Web3 Wallet Login", async () => {
     body: JSON.stringify({
       address: account.address,
       signature: signature,
+      nonce: nonceData.nonce,
       message: nonceData.message,
     }),
   });
@@ -296,8 +346,8 @@ test("Live API & Supabase: 1-Click Web3 Wallet Login", async () => {
 
 test("Live API & Supabase: Referral Attribution, Validation & Privacy Masking", async () => {
   const timestamp = Date.now();
-  const emailA = `ref_referrer_${timestamp}@novaspark.io`;
-  const emailB = `ref_referee_${timestamp}@novaspark.io`;
+  const emailA = `ref_referrer_${timestamp}@example.com`;
+  const emailB = `ref_referee_${timestamp}@example.com`;
   const password = "Password123!Secure";
 
   // 1. Register User A (Referrer)
@@ -348,7 +398,7 @@ test("Live API & Supabase: Referral Attribution, Validation & Privacy Masking", 
   assert.ok(recentMember.display_name.includes("***"), "Display name should contain masking asterisks");
 
   // 4. Test invalid / unknown referral code handling: gracefully ignored
-  const emailC = `ref_unknown_${timestamp}@novaspark.io`;
+  const emailC = `ref_unknown_${timestamp}@example.com`;
   const regCRes = await fetch(`${BASE}/api/auth/register`, {
     method: "POST",
     headers: { "Content-Type": "application/json" },
@@ -371,8 +421,8 @@ test("Live API & Supabase: Referral Attribution, Validation & Privacy Masking", 
 
 test("Live API & Supabase: Wallet Multi-Account Conflict Prevention & Unlink", async () => {
   const timestamp = Date.now();
-  const emailA = `wallet_user_a_${timestamp}@novaspark.io`;
-  const emailB = `wallet_user_b_${timestamp}@novaspark.io`;
+  const emailA = `wallet_user_a_${timestamp}@example.com`;
+  const emailB = `wallet_user_b_${timestamp}@example.com`;
   const password = "Password123!Secure";
 
   // Register User A
@@ -455,7 +505,7 @@ test("Live API & Supabase: Wallet Multi-Account Conflict Prevention & Unlink", a
 
 test("Live API & Supabase: Notification Read Action & Persistence", async () => {
   const timestamp = Date.now();
-  const email = `notif_user_${timestamp}@novaspark.io`;
+  const email = `notif_user_${timestamp}@example.com`;
   const password = "Password123!Secure";
 
   const reg = await (await fetch(`${BASE}/api/auth/register`, {
@@ -493,7 +543,7 @@ test("Live API & Supabase: Notification Read Action & Persistence", async () => 
 
 test("Live API: Password Reset and Forgot Password Endpoints", async () => {
   const timestamp = Date.now();
-  const email = `pwd_reset_${timestamp}@novaspark.io`;
+  const email = `pwd_reset_${timestamp}@example.com`;
   const oldPassword = "Password123!Old";
   const newPassword = "Password123!NewUpdated";
 
@@ -590,7 +640,7 @@ test("Live API & Supabase: Contact Form Validation & Submission", async () => {
 
 test("Live API & Supabase: Newsletter Subscription & Deduplication", async () => {
   const timestamp = Date.now();
-  const subEmail = `newsletter_${timestamp}@novaspark.io`;
+  const subEmail = `newsletter_${timestamp}@example.com`;
 
   // First subscription
   const sub1 = await fetch(`${BASE}/api/subscribe`, {
@@ -648,7 +698,7 @@ test("Live API: Unauthenticated access to new protected routes is rejected", asy
 
 test("Live API: POST /api/user/staking/record validates body schema (auth required)", async () => {
   // Register a user to get a valid token
-  const email = `stk_val_${Date.now()}@novaspark.io`;
+  const email = `stk_val_${Date.now()}@example.com`;
   const reg = await (await fetch(`${BASE}/api/auth/register`, {
     method: "POST",
     headers: { "Content-Type": "application/json" },
@@ -668,7 +718,7 @@ test("Live API: POST /api/user/staking/record validates body schema (auth requir
 });
 
 test("Live API: POST /api/user/rewards/record-claim validates body schema (auth required)", async () => {
-  const email = `rwd_val_${Date.now()}@novaspark.io`;
+  const email = `rwd_val_${Date.now()}@example.com`;
   const reg = await (await fetch(`${BASE}/api/auth/register`, {
     method: "POST",
     headers: { "Content-Type": "application/json" },
@@ -688,7 +738,7 @@ test("Live API: POST /api/user/rewards/record-claim validates body schema (auth 
 });
 
 test("Live API & Supabase: Dashboard, Transactions, Staking, Rewards endpoints authenticated lifecycle", async () => {
-  const email = `dash_${Date.now()}@novaspark.io`;
+  const email = `dash_${Date.now()}@example.com`;
   const reg = await (await fetch(`${BASE}/api/auth/register`, {
     method: "POST",
     headers: { "Content-Type": "application/json" },
@@ -732,7 +782,7 @@ test("Live API & Supabase: Dashboard, Transactions, Staking, Rewards endpoints a
 });
 
 test("Live API: GET /api/user/transactions/export returns CSV (auth required)", async () => {
-  const email = `txexp_${Date.now()}@novaspark.io`;
+  const email = `txexp_${Date.now()}@example.com`;
   const reg = await (await fetch(`${BASE}/api/auth/register`, {
     method: "POST",
     headers: { "Content-Type": "application/json" },
@@ -748,7 +798,7 @@ test("Live API: GET /api/user/transactions/export returns CSV (auth required)", 
 });
 
 test("Live API: PATCH /api/user/notifications/read-all marks all as read", async () => {
-  const email = `readall_${Date.now()}@novaspark.io`;
+  const email = `readall_${Date.now()}@example.com`;
   const reg = await (await fetch(`${BASE}/api/auth/register`, {
     method: "POST",
     headers: { "Content-Type": "application/json" },
@@ -773,7 +823,7 @@ test("Live API: PATCH /api/user/notifications/read-all marks all as read", async
 });
 
 test("Live API: GET /api/user/notifications filters by type and unread_only", async () => {
-  const email = `notiffilter_${Date.now()}@novaspark.io`;
+  const email = `notiffilter_${Date.now()}@example.com`;
   const reg = await (await fetch(`${BASE}/api/auth/register`, {
     method: "POST",
     headers: { "Content-Type": "application/json" },

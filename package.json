@@ -9,7 +9,8 @@
     "start": "node src/index.js",
     "setup:storage": "node scripts/setup-storage.js",
     "build": "node --check src/app.js && node --check src/index.js",
-    "test:unit": "node --test test/user-panel.test.js"
+    "test:unit": "node scripts/test.js",
+    "test:live": "RUN_LIVE_TESTS=1 node scripts/test-live.js"
   },
   "keywords": [],
   "author": "",

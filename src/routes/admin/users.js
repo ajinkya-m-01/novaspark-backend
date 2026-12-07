@@ -1,8 +1,11 @@
 import { Router } from "express";
+import { randomUUID } from "crypto";
 import { Resend } from "resend";
 import { z } from "zod";
 import { supabase } from "../../supabase.js";
 import { config } from "../../config.js";
+import { getUserBalance } from "../../lib/user-panel.js";
+import { units } from "../../lib/amounts.js";
 import { adminLimiter, recordAdminAudit, parseFieldErrors, MAX_LIMIT } from "./_helpers.js";
 
 const router = Router();
@@ -36,6 +39,26 @@ const notifySchema = z.object({
   title: z.string().min(1).max(150),
   message: z.string().min(1).max(2000),
   type: z.enum(["info", "success", "warning", "error"]).default("info"),
+});
+
+const ledgerAdjustSchema = z.object({
+  amount: z
+    .string()
+    .trim()
+    .regex(/^-?\d{1,18}(\.\d{1,18})?$/, "Invalid decimal amount")
+    .refine((v) => {
+      try {
+        const neg = v.startsWith("-");
+        const mag = units(neg ? v.slice(1) : v);
+        return mag > 0n;
+      } catch {
+        return false;
+      }
+    }, "Amount must be non-zero"),
+  symbol: z.string().trim().min(1).max(20).default("TOKEN"),
+  type: z.enum(["adjustment", "deposit", "reward"]).default("adjustment"),
+  note: z.string().trim().min(3, "Note is required (min 3 characters)").max(500),
+  refId: z.string().trim().min(1).max(100).optional(),
 });
 
 // ─── GET /api/admin/users ────────────────────────────────────────────────────
@@ -111,7 +134,7 @@ router.get("/:id", limiter, async (req, res) => {
       return res.status(404).json({ error: "User not found" });
     }
 
-    const [walletsResult, kycResult, txResult, stakingResult, referralsResult, ticketsResult] =
+    const [walletsResult, kycResult, txResult, stakingResult, referralsResult, ticketsResult, sponsorResult, balance] =
       await Promise.all([
         supabase.from("wallets").select("*").eq("user_id", userId),
         supabase
@@ -128,17 +151,31 @@ router.get("/:id", limiter, async (req, res) => {
           .order("created_at", { ascending: false })
           .limit(10),
         supabase.from("staking_positions").select("*").eq("user_id", userId),
-        supabase.from("profiles").select("id, display_name, email, status, created_at").eq("sponsor_id", userId),
+        supabase
+          .from("profiles")
+          .select("id, display_name, email, status, kyc_status, created_at")
+          .eq("sponsor_id", userId)
+          .order("created_at", { ascending: false }),
         supabase
           .from("support_tickets")
           .select("*")
           .eq("user_id", userId)
           .order("created_at", { ascending: false }),
+        profile.sponsor_id
+          ? supabase
+              .from("profiles")
+              .select("id, display_name, email, unique_user_id, referral_code")
+              .eq("id", profile.sponsor_id)
+              .maybeSingle()
+          : Promise.resolve({ data: null, error: null }),
+        getUserBalance(supabase, userId),
       ]);
 
     return res.json({
       ok: true,
       profile,
+      sponsor: sponsorResult.data ?? null,
+      balance,
       wallets: walletsResult.data ?? [],
       kyc: kycResult.data ?? null,
       transactions: txResult.data ?? [],
@@ -306,6 +343,60 @@ router.post("/:id/notify", limiter, async (req, res) => {
   } catch (err) {
     console.error("Error in POST /admin/users/:id/notify:", err);
     return res.status(500).json({ error: "Failed to send notification" });
+  }
+});
+
+// ─── POST /api/admin/users/:id/ledger ────────────────────────────────────────
+router.post("/:id/ledger", limiter, async (req, res) => {
+  const result = ledgerAdjustSchema.safeParse(req.body);
+  if (!result.success) {
+    return res.status(400).json({ error: "Invalid input", fields: parseFieldErrors(result.error) });
+  }
+
+  const { amount, symbol, type, note, refId } = result.data;
+  const targetId = req.params.id;
+  const ref_id = refId ?? randomUUID();
+
+  try {
+    const { data: target } = await supabase.from("profiles").select("id").eq("id", targetId).maybeSingle();
+    if (!target) {
+      return res.status(404).json({ error: "User not found" });
+    }
+
+    const { data: entry, error: insertError } = await supabase
+      .from("ledger_entries")
+      .insert({
+        user_id: targetId,
+        type,
+        amount,
+        symbol,
+        ref_type: "admin_adjustment",
+        ref_id,
+        note,
+        created_by: req.user.id,
+      })
+      .select()
+      .single();
+
+    if (insertError) {
+      if (insertError.code === "23505") {
+        return res.status(409).json({ error: "Duplicate ledger adjustment reference" });
+      }
+      console.error("Error inserting ledger entry:", insertError.message);
+      return res.status(500).json({ error: "Failed to record ledger entry" });
+    }
+
+    await recordAdminAudit(req.user.id, "ledger_adjustment", {
+      targetUserId: targetId,
+      reason: note,
+      metadata: { amount, symbol, type, ref_id },
+    });
+
+    const balance = await getUserBalance(supabase, targetId);
+    return res.status(201).json({ ok: true, entry, balance });
+  } catch (err) {
+    console.error("Error in POST /admin/users/:id/ledger:", err);
+    return res.status(500).json({ error: "Failed to record ledger entry" });
   }
 });
 

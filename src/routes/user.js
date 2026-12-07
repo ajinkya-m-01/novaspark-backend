@@ -3,19 +3,24 @@ import crypto from "crypto";
 import { z } from "zod";
 import { isValidPhoneNumber } from "libphonenumber-js";
 import { supabase } from "../supabase.js";
+import { config } from "../config.js";
 import { requireAuth } from "../middleware/auth.js";
 
-import { route,validate,checked,empty,userLimiter } from "../lib/user-panel.js";
+import { route, validate, checked, pagination, userLimiter } from "../lib/user-panel.js";
 const router = Router();
 router.use(requireAuth);
 
-function maskDisplayName(name) {
+export function maskDisplayName(name) {
   if (!name) return "Member";
   const clean = name.trim();
   if (clean.length <= 2) return clean[0] + "*";
   if (clean.includes("@")) {
     const [local, domain] = clean.split("@");
     return local.slice(0, 2) + "***@" + domain;
+  }
+  const digits = clean.replace(/[\s\-()]/g, "");
+  if (/^\+?\d{7,15}$/.test(digits)) {
+    return digits.slice(0, 3) + "****" + digits.slice(-2);
   }
   if (clean.includes(" ")) {
     const parts = clean.split(/\s+/);
@@ -56,7 +61,7 @@ router.get("/profile", async (req, res) => {
     const { count: referralCount } = await supabase
       .from("profiles")
       .select("*", { count: "exact", head: true })
-      .eq("referred_by", profile?.referral_code || "");
+      .eq("sponsor_id", req.user.id);
 
     return res.json({ ok: true, profile, referralCount: referralCount || 0 });
   } catch (err) {
@@ -66,20 +71,22 @@ router.get("/profile", async (req, res) => {
 });
 
 // ─── PATCH /api/user/profile ───────────────────────────────────────────────────
-const updateProfileSchema = z.object({
-  displayName: z
-    .string()
-    .trim()
-    .min(2, "Name must be at least 2 characters")
-    .max(50)
-    .optional(),
-  country: z.string().min(1).optional(),
-  mobileNumber: z
-    .string()
-    .refine((v) => isValidPhoneNumber(v), "Invalid mobile number (E.164 format required)")
-    .optional(),
-  timezone: z.string().optional(),
-});
+const updateProfileSchema = z
+  .object({
+    displayName: z
+      .string()
+      .trim()
+      .min(2, "Name must be at least 2 characters")
+      .max(50)
+      .optional(),
+    country: z.string().trim().min(1).max(100).optional(),
+    mobileNumber: z
+      .string()
+      .refine((v) => isValidPhoneNumber(v), "Invalid mobile number (E.164 format required)")
+      .optional(),
+    timezone: z.string().trim().min(1).max(100).optional(),
+  })
+  .strict();
 
 router.patch("/profile", async (req, res) => {
   const result = updateProfileSchema.safeParse(req.body);
@@ -94,7 +101,9 @@ router.patch("/profile", async (req, res) => {
 
   const updates = {};
   if (result.data.displayName !== undefined) updates.display_name = result.data.displayName;
-  // country, mobile_number, timezone are validated above but not yet in the DB schema
+  if (result.data.country !== undefined) updates.country = result.data.country;
+  if (result.data.mobileNumber !== undefined) updates.mobile_number = result.data.mobileNumber;
+  if (result.data.timezone !== undefined) updates.timezone = result.data.timezone;
   updates.updated_at = new Date().toISOString();
 
   try {
@@ -154,26 +163,52 @@ router.delete("/wallets/:id", async (req, res) => {
 
 // ─── GET /api/user/notifications ──────────────────────────────────────────────
 router.get("/notifications", async (req, res) => {
-  const { type, unread_only } = req.query;
+  const parsed = z.object({
+    type: z.string().min(1).max(50).optional(),
+    unread_only: z.enum(["true", "false"]).optional(),
+    page: z.coerce.number().int().min(1).default(1),
+    limit: z.coerce.number().int().min(1).max(100).default(20),
+  }).safeParse(req.query);
+
+  if (!parsed.success) {
+    return res.status(400).json({ error: "Invalid query parameters" });
+  }
+
+  const { type, unread_only, page, limit } = parsed.data;
+  const offset = (page - 1) * limit;
+
   try {
     let query = supabase
       .from("notifications")
-      .select("id, title, message, type, read, created_at, link, link_type")
+      .select("id, title, message, type, read, created_at, link, link_type", { count: "exact" })
       .eq("user_id", req.user.id)
       .order("created_at", { ascending: false })
-      .limit(50);
+      .range(offset, offset + limit - 1);
 
     if (type) query = query.eq("type", type);
     if (unread_only === "true") query = query.eq("read", false);
 
-    const { data: notifications, error } = await query;
+    const { data: notifications, count, error } = await query;
     if (error) {
       console.warn("Notifications query warning:", error.message);
-      return res.json({ ok: true, notifications: [] });
+      return res.json({
+        ok: true,
+        notifications: [],
+        pagination: { page, limit, total: 0, totalPages: 0 },
+      });
     }
-    return res.json({ ok: true, notifications: notifications || [] });
+    const total = count ?? 0;
+    return res.json({
+      ok: true,
+      notifications: notifications || [],
+      pagination: { page, limit, total, totalPages: Math.ceil(total / limit) },
+    });
   } catch {
-    return res.json({ ok: true, notifications: [] });
+    return res.json({
+      ok: true,
+      notifications: [],
+      pagination: { page, limit, total: 0, totalPages: 0 },
+    });
   }
 });
 
@@ -219,13 +254,58 @@ router.patch("/preferences",panelLimiter,route(async(req,res)=>{
  const prefs=validate(z.object({transactions:z.boolean(),referrals:z.boolean(),governance:z.boolean(),news:z.boolean()}).strict(),req.body);
  checked(await supabase.from("profiles").update({notification_preferences:prefs}).eq("id",req.user.id));res.json({ok:true});
 }));
-router.get("/referrals",panelLimiter,route(async(req,res)=>{
- validate(empty,req.query);
- const {data:profile}=checked(await supabase.from("profiles").select("referral_code").eq("id",req.user.id).single());
- const referralCode=profile.referral_code;
- const {data:users,count}=checked(await supabase.from("profiles").select("id,display_name,created_at,kyc_status",{count:"exact"}).eq("referred_by",referralCode).order("created_at",{ascending:false}));
- const {data:rewards}=checked(await supabase.from("rewards").select("amount").eq("user_id",req.user.id).eq("source","referral"));
- const verified=(users??[]).filter(u=>u.kyc_status==="approved").length;
- res.json({ok:true,referralCode,totalReferrals:count??0,verified,pending:(count??0)-verified,rewardsEarned:String((rewards??[]).reduce((n,r)=>n+Number(r.amount),0)),recentReferrals:(users??[]).map(u=>({...u,display_name:maskDisplayName(u.display_name)}))});
+const referralListSchema = z.object(pagination).strict();
+router.get("/referrals", panelLimiter, route(async (req, res) => {
+  const { page, limit } = validate(referralListSchema, req.query);
+  const { data: profile } = checked(await supabase.from("profiles").select("referral_code").eq("id", req.user.id).single());
+  const referralCode = profile.referral_code;
+  const referralLink = `${config.FRONTEND_URL.replace(/\/$/, "")}/register?ref=${encodeURIComponent(referralCode)}`;
+  const offset = (page - 1) * limit;
+
+  const [{ data: users, count }, { count: verifiedCount }, { data: rewards }] = await Promise.all([
+    supabase
+      .from("profiles")
+      .select("id, display_name, created_at, kyc_status", { count: "exact" })
+      .eq("sponsor_id", req.user.id)
+      .order("created_at", { ascending: false })
+      .range(offset, offset + limit - 1)
+      .then(checked),
+    supabase
+      .from("profiles")
+      .select("id", { count: "exact", head: true })
+      .eq("sponsor_id", req.user.id)
+      .eq("kyc_status", "approved")
+      .then(checked),
+    supabase
+      .from("rewards")
+      .select("amount")
+      .eq("user_id", req.user.id)
+      .eq("source", "referral")
+      .then(checked),
+  ]);
+
+  const totalReferrals = count ?? 0;
+  const verified = verifiedCount ?? 0;
+  const masked = (users ?? []).map((u) => ({
+    id: u.id,
+    display_name: maskDisplayName(u.display_name),
+    created_at: u.created_at,
+    kyc_status: u.kyc_status,
+  }));
+
+  res.json({
+    ok: true,
+    referralCode,
+    referralLink,
+    totalReferrals,
+    verified,
+    pending: Math.max(0, totalReferrals - verified),
+    page,
+    limit,
+    totalPages: Math.ceil(totalReferrals / limit),
+    rewardsEarned: String((rewards ?? []).reduce((n, r) => n + Number(r.amount), 0)),
+    referrals: masked,
+    recentReferrals: masked,
+  });
 }));
 export default router;

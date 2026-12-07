@@ -372,9 +372,11 @@ test("IDOR: GET support ticket belonging to other user → 404", async () => {
 
 test("IDOR: DELETE withdrawal of other user → 409 (not found as pending)", async () => {
   withNormalUser();
-  resolveQuery = () => ({ data: null, error: null }); // cancellation finds no matching pending row
+  // The atomic RPC finds no pending withdrawal owned by this user.
+  rpcResult = { data: null, error: { message: "WITHDRAWAL_STATE" } };
   const r = await api(`/api/user/withdrawals/${otherId}`, "DELETE");
   assert.equal(r.status, 409);
+  assert.deepEqual(calls.find((c) => c.rpc === "user_panel_withdrawal_cancel")?.args, { uid, wid: otherId });
 });
 
 // ═══════════════════════════════════════════════════════════════════════════════
@@ -671,12 +673,15 @@ test("CORS: request from disallowed origin has no CORS headers → blocked", asy
   assert.ok(!acao || acao !== "https://evil.example.com", "CORS must not allow evil.example.com");
 });
 
-test("CORS: request from allowed localhost origin has CORS headers", async () => {
-  const r = await fetch(`${base}/api/health`, {
-    headers: { Origin: "http://localhost:5173" },
-  });
+test("CORS: configured CORS_ORIGIN is allowed; localhost is not unless NODE_ENV=development", async () => {
+  const { config } = await import("../src/config.js");
+  const ok = await fetch(`${base}/api/health`, { headers: { Origin: config.CORS_ORIGIN } });
+  assert.equal(ok.headers.get("access-control-allow-origin"), config.CORS_ORIGIN);
+  const other = "http://localhost:3999";
+  const r = await fetch(`${base}/api/health`, { headers: { Origin: other } });
   const acao = r.headers.get("access-control-allow-origin");
-  assert.ok(acao, "CORS allow header should be present for allowed origin");
+  if (config.NODE_ENV === "development") assert.equal(acao, other);
+  else assert.notEqual(acao, other);
 });
 
 // ═══════════════════════════════════════════════════════════════════════════════
@@ -749,7 +754,12 @@ test("BUSINESS: registration with weak password → 400", async () => {
 test("BUSINESS: registration with underage user (DOB today) not in registration schema (KYC checks it)", async () => {
   // Registration doesn't check age — KYC does. Confirm register accepts any DOB.
   // This is correct: age gate is at KYC, not registration.
-  const r = await apiNoAuth("/api/auth/register", "POST", {
+  // Never reach the real Supabase Auth API from this offline suite.
+  const origCreateUser = supabase.auth.admin.createUser;
+  supabase.auth.admin.createUser = async () => ({ data: null, error: { code: "email_exists", message: "exists" } });
+  let r;
+  try {
+  r = await apiNoAuth("/api/auth/register", "POST", {
     email: "young@example.com",
     password: "Password123!Secure",
     displayName: "Young User",
@@ -759,7 +769,9 @@ test("BUSINESS: registration with underage user (DOB today) not in registration 
     country: "Australia",
     agreeTerms: true,
   });
-  // May fail on Supabase createUser but not because of age — 400 or 500 from Supabase mock
+  } finally {
+    supabase.auth.admin.createUser = origCreateUser;
+  }
   assert.ok([201, 400, 500].includes(r.status));
 });
 

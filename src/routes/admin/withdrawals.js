@@ -1,6 +1,7 @@
 import { Router } from "express";
 import { z } from "zod";
 import { supabase } from "../../supabase.js";
+import { checked } from "../../lib/user-panel.js";
 import { adminLimiter, recordAdminAudit, parseFieldErrors, MAX_LIMIT } from "./_helpers.js";
 
 const router = Router();
@@ -8,7 +9,7 @@ const limiter = adminLimiter(60);
 const TX_HASH_RE = /^0x[0-9a-fA-F]{64}$/;
 
 const listQuerySchema = z.object({
-  status: z.enum(["pending", "approved", "rejected", "processed"]).optional(),
+  status: z.enum(["pending", "approved", "rejected", "processed", "cancelled"]).optional(),
   search: z.string().trim().max(100).optional(),
   page: z.coerce.number().int().min(1).default(1),
   limit: z.coerce.number().int().min(1).max(MAX_LIMIT).default(20),
@@ -17,17 +18,16 @@ const listQuerySchema = z.object({
 const reviewSchema = z
   .object({
     status: z.enum(["approved", "rejected"]),
-    reason: z.string().min(10).optional(),
-    tx_hash: z.string().regex(TX_HASH_RE, "Invalid transaction hash").optional(),
+    reason: z.string().trim().min(10).optional(),
   })
   .refine((v) => v.status !== "rejected" || Boolean(v.reason), {
     message: "A reason is required when rejecting",
     path: ["reason"],
-  })
-  .refine((v) => v.status !== "approved" || Boolean(v.tx_hash), {
-    message: "A transaction hash is required when approving",
-    path: ["tx_hash"],
   });
+
+const markPaidSchema = z.object({
+  tx_hash: z.string().trim().regex(TX_HASH_RE, "Invalid transaction hash (0x + 64 hex chars)"),
+});
 
 // ─── GET /api/admin/withdrawals ──────────────────────────────────────────────
 router.get("/", limiter, async (req, res) => {
@@ -69,82 +69,68 @@ router.get("/", limiter, async (req, res) => {
 });
 
 // ─── PATCH /api/admin/withdrawals/:id/review ─────────────────────────────────
-router.patch("/:id/review", limiter, async (req, res) => {
+router.patch("/:id/review", limiter, async (req, res, next) => {
   const result = reviewSchema.safeParse(req.body);
   if (!result.success) {
     return res.status(400).json({ error: "Invalid input", fields: parseFieldErrors(result.error) });
   }
 
-  const { status, reason, tx_hash } = result.data;
+  const { status, reason } = result.data;
   const requestId = req.params.id;
 
   try {
-    const { data: request } = await supabase
-      .from("withdrawal_requests")
-      .select("*")
-      .eq("id", requestId)
-      .maybeSingle();
-
-    if (!request) {
-      return res.status(404).json({ error: "Withdrawal request not found" });
-    }
-    if (request.status !== "pending") {
-      return res.status(400).json({ error: "This request has already been reviewed" });
-    }
-
-    const { data: updated, error: updateError } = await supabase
-      .from("withdrawal_requests")
-      .update({
-        status,
-        reason: reason ?? null,
-        tx_hash: tx_hash ?? null,
-        reviewed_by: req.user.id,
-        reviewed_at: new Date().toISOString(),
-        processed_at: status === "approved" ? new Date().toISOString() : null,
-      })
-      .eq("id", requestId)
-      .eq("status", "pending")
-      .select()
-      .single();
-
-    if (updateError) {
-      return res.status(500).json({ error: "Failed to update withdrawal request" });
-    }
-
-    if (status === "approved") {
-      await supabase.from("transactions").insert({
-        user_id: request.user_id,
-        type: "transfer_out",
-        amount: request.amount,
-        symbol: request.symbol,
-        status: "confirmed",
-        tx_hash,
-        confirmed_at: new Date().toISOString(),
-      });
-    }
-
-    await supabase.from("notifications").insert({
-      user_id: request.user_id,
-      title: status === "approved" ? "Withdrawal approved" : "Withdrawal rejected",
-      message:
-        status === "approved"
-          ? `Your withdrawal of ${request.amount} ${request.symbol} has been processed.`
-          : reason,
-      type: status === "approved" ? "success" : "warning",
-      link: "/transactions",
-      link_type: "transaction",
-    });
+    const { data: updated } = checked(
+      await supabase.rpc("admin_withdrawal_review", {
+        admin_id: req.user.id,
+        wid: requestId,
+        new_status: status,
+        p_reason: reason ?? null,
+      }),
+    );
 
     await recordAdminAudit(req.user.id, "withdrawal_review", {
-      targetUserId: request.user_id,
-      reason,
-      metadata: { request_id: requestId, status, tx_hash },
+      targetUserId: updated?.user_id ?? null,
+      reason: reason ?? null,
+      metadata: { request_id: requestId, status },
     });
 
     return res.json({ ok: true, withdrawal: updated });
   } catch (err) {
+    if (err?.status) return res.status(err.status).json({ error: err.message });
     console.error("Error in PATCH /admin/withdrawals/:id/review:", err);
-    return res.status(500).json({ error: "Failed to review withdrawal request" });
+    return next(err);
+  }
+});
+
+// ─── POST /api/admin/withdrawals/:id/mark-paid ───────────────────────────────
+router.post("/:id/mark-paid", limiter, async (req, res, next) => {
+  const result = markPaidSchema.safeParse(req.body);
+  if (!result.success) {
+    return res.status(400).json({ error: "Invalid input", fields: parseFieldErrors(result.error) });
+  }
+
+  const { tx_hash } = result.data;
+  const requestId = req.params.id;
+
+  try {
+    const { data: updated } = checked(
+      await supabase.rpc("admin_withdrawal_mark_paid", {
+        admin_id: req.user.id,
+        wid: requestId,
+        p_tx_hash: tx_hash,
+      }),
+    );
+
+    await recordAdminAudit(req.user.id, "withdrawal_mark_paid", {
+      targetUserId: updated?.user_id ?? null,
+      metadata: { request_id: requestId, tx_hash },
+    });
+
+    return res.json({ ok: true, withdrawal: updated });
+  } catch (err) {
+    if (err?.status) return res.status(err.status).json({ error: err.message });
+    console.error("Error in POST /admin/withdrawals/:id/mark-paid:", err);
+    return next(err);
   }
 });
 

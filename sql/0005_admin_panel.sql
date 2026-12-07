@@ -59,7 +59,7 @@ CREATE TABLE IF NOT EXISTS public.presale_rounds (
   name text NOT NULL,
   price_usd numeric(18, 8) NOT NULL CHECK (price_usd > 0),
   hard_cap numeric(36, 18) NOT NULL CHECK (hard_cap > 0),
-  tokens_sold numeric(36, 18) NOT NULL DEFAULT 0,
+  sold numeric(36, 18) NOT NULL DEFAULT 0,
   min_per_wallet numeric(36, 18) NOT NULL DEFAULT 0,
   max_per_wallet numeric(36, 18) NOT NULL,
   start_time timestamptz NOT NULL,

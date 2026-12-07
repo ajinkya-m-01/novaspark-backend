@@ -13,7 +13,13 @@ const envSchema = z.object({
   ADMIN_EMAIL: z.string().email().or(z.literal("")).default(""),
   SUPABASE_STORAGE_BUCKET_KYC: z.string().default("kyc-documents"),
   SUPABASE_STORAGE_BUCKET_SUPPORT: z.string().default("support-attachments"),
+  NODE_ENV: z.string().default("production"),
+  TRUST_PROXY: z.string().default(""),
+  CHAIN_ID: z.coerce.number().int().positive().default(97),
   BRAND_NAME: z.string().default("Platform"),
+  WITHDRAWAL_MIN_AMOUNT: z.string().regex(/^\d+(\.\d+)?$/).default("0.01"),
+  WITHDRAWAL_MAX_AMOUNT: z.string().regex(/^\d+(\.\d+)?$/).default("1000000"),
+  ENABLE_CLEANUP_JOB: z.enum(["true", "false"]).default("false").transform((v) => v === "true"),
 });
 
 const parsed = envSchema.safeParse(process.env);
