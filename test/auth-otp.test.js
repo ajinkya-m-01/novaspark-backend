@@ -53,8 +53,9 @@ function runQuery(table, ops) {
   }
   const upd = has("update");
   if (upd) {
-    rows.filter(matches).forEach((r) => Object.assign(r, upd[1][0]));
-    return { data: null, error: null };
+    const matched = rows.filter(matches);
+    matched.forEach((r) => Object.assign(r, upd[1][0]));
+    return { data: has("select") ? (matched[0] ? { id: matched[0].id } : null) : null, error: null };
   }
   let found = rows.filter(matches);
   const order = has("order");
@@ -64,6 +65,7 @@ function runQuery(table, ops) {
 
 const original = {
   from: supabase.from,
+  rpc: supabase.rpc,
   createUser: supabase.auth.admin.createUser,
   updateUserById: supabase.auth.admin.updateUserById,
   mailSend: otpMailer.send,
@@ -74,6 +76,41 @@ let server, base;
 
 before(async () => {
   resetState();
+  supabase.rpc = async (name, args) => {
+    if (name === "otp_claim_attempt") {
+      const now = new Date().toISOString();
+      const candidates = tables.email_otps
+        .filter((r) => r.destination === args.p_destination && r.type === args.p_type && !r.consumed && String(r.expires_at) > now)
+        .sort((a, b) => String(b.created_at).localeCompare(String(a.created_at)));
+      const row = candidates[0];
+      if (!row) return { data: { found: false, locked: false, attempts: 0, attempts_remaining: 0 }, error: null };
+      const maxAttempts = args.p_max_attempts ?? 5;
+      row.attempts += 1;
+      if (row.attempts > maxAttempts) {
+        row.consumed = true;
+        return { data: { found: true, locked: true, otp_id: row.id, attempts: row.attempts, attempts_remaining: 0 }, error: null };
+      }
+      return {
+        data: {
+          found: true,
+          locked: false,
+          otp_id: row.id,
+          code_hash: row.code_hash,
+          attempts: row.attempts,
+          attempts_remaining: maxAttempts - row.attempts,
+        },
+        error: null,
+      };
+    }
+    if (name === "otp_consume") {
+      const now = new Date().toISOString();
+      const row = tables.email_otps.find((r) => r.id === args.p_otp_id && !r.consumed && String(r.expires_at) > now);
+      if (!row) return { data: false, error: null };
+      row.consumed = true;
+      return { data: true, error: null };
+    }
+    return { data: null, error: null };
+  };
   supabase.from = (table) => {
     const ops = [];
     const q = new Proxy({}, {
@@ -112,7 +149,7 @@ before(async () => {
 });
 
 after(async () => {
-  Object.assign(supabase, { from: original.from });
+  Object.assign(supabase, { from: original.from, rpc: original.rpc });
   supabase.auth.admin.createUser = original.createUser;
   supabase.auth.admin.updateUserById = original.updateUserById;
   otpMailer.send = original.mailSend;

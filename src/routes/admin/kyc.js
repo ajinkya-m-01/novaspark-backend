@@ -1,10 +1,18 @@
 import { Router } from "express";
 import { z } from "zod";
 import { supabase } from "../../supabase.js";
-import { adminLimiter, recordAdminAudit, parseFieldErrors, MAX_LIMIT } from "./_helpers.js";
-
+import {
+  adminLimiter,
+  MAX_LIMIT,
+  parseFieldErrors,
+  recordAdminAudit,
+  requirePermission,
+  sanitizeSearch,
+  validateUuidParam,
+} from "./_helpers.js";
 import { kycBucket } from "../../lib/storage.js";
 import { checked } from "../../lib/user-panel.js";
+
 const router = Router();
 const limiter = adminLimiter(60);
 
@@ -18,7 +26,7 @@ const listQuerySchema = z.object({
 const reviewSchema = z
   .object({
     status: z.enum(["approved", "rejected", "resubmit"]),
-    reason: z.string().min(10).optional(),
+    reason: z.string().trim().min(10).optional(),
   })
   .refine((v) => v.status === "approved" || Boolean(v.reason), {
     message: "A reason is required when rejecting or requesting resubmission",
@@ -26,7 +34,7 @@ const reviewSchema = z
   });
 
 // ─── GET /api/admin/kyc ──────────────────────────────────────────────────────
-router.get("/", limiter, async (req, res) => {
+router.get("/", limiter, requirePermission("kyc:read"), async (req, res) => {
   const parsed = listQuerySchema.safeParse(req.query);
   if (!parsed.success) {
     return res.status(400).json({ error: "Invalid query parameters", fields: parseFieldErrors(parsed.error) });
@@ -42,7 +50,8 @@ router.get("/", limiter, async (req, res) => {
       .range(offset, offset + limit - 1);
 
     if (status) query = query.eq("status", status);
-    if (search) query = query.ilike("full_name", `%${search}%`);
+    const cleanSearch = sanitizeSearch(search);
+    if (cleanSearch) query = query.ilike("full_name", `%${cleanSearch}%`);
 
     const { data: submissions, count, error } = await query;
     if (error) {
@@ -65,7 +74,7 @@ router.get("/", limiter, async (req, res) => {
 });
 
 // ─── GET /api/admin/kyc/:id ──────────────────────────────────────────────────
-router.get("/:id", limiter, async (req, res) => {
+router.get("/:id", limiter, requirePermission("kyc:read"), validateUuidParam("id"), async (req, res) => {
   try {
     const { data: submission, error } = await supabase
       .from("kyc_submissions")
@@ -77,10 +86,10 @@ router.get("/:id", limiter, async (req, res) => {
       return res.status(404).json({ error: "KYC submission not found" });
     }
 
-    for (const key of ["front_url","back_url","selfie_url"]) {
+    for (const key of ["front_url", "back_url", "selfie_url"]) {
       if (submission[key] && !submission[key].startsWith("https://")) {
-        const {data}=checked(await supabase.storage.from(kycBucket).createSignedUrl(submission[key],300));
-        submission[key]=data.signedUrl;
+        const { data } = checked(await supabase.storage.from(kycBucket).createSignedUrl(submission[key], 300));
+        submission[key] = data.signedUrl;
       }
     }
     return res.json({ ok: true, submission });
@@ -91,7 +100,7 @@ router.get("/:id", limiter, async (req, res) => {
 });
 
 // ─── PATCH /api/admin/kyc/:id/review ─────────────────────────────────────────
-router.patch("/:id/review", limiter, async (req, res) => {
+router.patch("/:id/review", limiter, requirePermission("kyc:review"), validateUuidParam("id"), async (req, res) => {
   const result = reviewSchema.safeParse(req.body);
   if (!result.success) {
     return res.status(400).json({ error: "Invalid input", fields: parseFieldErrors(result.error) });
@@ -101,56 +110,27 @@ router.patch("/:id/review", limiter, async (req, res) => {
   const submissionId = req.params.id;
 
   try {
-    const { data: submission } = await supabase
-      .from("kyc_submissions")
-      .select("id, user_id")
-      .eq("id", submissionId)
-      .maybeSingle();
-
-    if (!submission) {
-      return res.status(404).json({ error: "KYC submission not found" });
-    }
-
-    const { data: updated, error: updateError } = await supabase
-      .from("kyc_submissions")
-      .update({
-        status,
-        reason: reason ?? null,
-        reviewed_by: req.user.id,
-        reviewed_at: new Date().toISOString(),
-      })
-      .eq("id", submissionId)
-      .select()
-      .single();
-
-    if (updateError) {
-      return res.status(500).json({ error: "Failed to update KYC submission" });
-    }
-
-    await supabase
-      .from("profiles")
-      .update({ kyc_status: status, updated_at: new Date().toISOString() })
-      .eq("id", submission.user_id);
-
-    const titles = {
-      approved: "Your KYC has been approved",
-      rejected: "Your KYC submission was rejected",
-      resubmit: "Please resubmit your KYC documents",
-    };
-    await supabase.from("notifications").insert({
-      user_id: submission.user_id,
-      title: titles[status],
-      message: reason ?? "Your identity verification has been approved.",
-      type: status === "approved" ? "success" : "warning",
-      link: "/kyc",
-      link_type: "kyc",
+    const { data: updated, error: rpcError } = await supabase.rpc("admin_kyc_review", {
+      p_admin_id: req.user.id,
+      p_submission_id: submissionId,
+      p_status: status,
+      p_reason: reason ?? null,
     });
 
-    await recordAdminAudit(req.user.id, "kyc_review", {
-      targetUserId: submission.user_id,
-      reason,
-      metadata: { submission_id: submissionId, status },
-    });
+    if (rpcError) {
+      const msg = rpcError.message || "";
+      if (msg.includes("NOT_FOUND")) {
+        return res.status(404).json({ error: "KYC submission not found" });
+      }
+      if (msg.includes("INVALID_STATUS_TRANSITION")) {
+        return res.status(409).json({ error: "KYC submission has already been reviewed" });
+      }
+      if (msg.includes("INVALID_KYC_STATUS")) {
+        return res.status(400).json({ error: "Invalid KYC status" });
+      }
+      console.error("Admin KYC review RPC error:", msg);
+      return res.status(500).json({ error: "Failed to review KYC submission" });
+    }
 
     return res.json({ ok: true, submission: updated });
   } catch (err) {

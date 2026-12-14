@@ -1,7 +1,16 @@
 import { Router } from "express";
 import { z } from "zod";
 import { supabase } from "../../supabase.js";
-import { adminLimiter, recordAdminAudit, parseFieldErrors } from "./_helpers.js";
+import { config as appConfig } from "../../config.js";
+import { decimal, units } from "../../lib/amounts.js";
+import {
+  adminLimiter,
+  MAX_LIMIT,
+  parseFieldErrors,
+  recordAdminAudit,
+  requirePermission,
+  validateUuidParam,
+} from "./_helpers.js";
 
 const router = Router();
 const limiter = adminLimiter(60);
@@ -16,8 +25,20 @@ const createConfigSchema = z.object({
   reward_rate_bps: z.coerce.number().int().min(0).max(10000),
 });
 
+const positionsQuerySchema = z.object({
+  status: z.enum(["active", "unlocked", "unstaked"]).optional(),
+  page: z.coerce.number().int().min(1).default(1),
+  limit: z.coerce.number().int().min(1).max(MAX_LIMIT).default(20),
+});
+
+const txQuerySchema = z.object({
+  status: z.enum(["pending", "confirmed", "failed"]).optional(),
+  page: z.coerce.number().int().min(1).default(1),
+  limit: z.coerce.number().int().min(1).max(MAX_LIMIT).default(20),
+});
+
 // ─── GET /api/admin/staking/config ───────────────────────────────────────────
-router.get("/config", limiter, async (_req, res) => {
+router.get("/config", limiter, requirePermission("staking:read"), async (_req, res) => {
   try {
     const { data: config, error } = await supabase
       .from("staking_config")
@@ -36,27 +57,37 @@ router.get("/config", limiter, async (_req, res) => {
 });
 
 // ─── POST /api/admin/staking/config ──────────────────────────────────────────
-router.post("/config", limiter, async (req, res) => {
+router.post("/config", limiter, requirePermission("staking:write"), async (req, res) => {
   const result = createConfigSchema.safeParse(req.body);
   if (!result.success) {
     return res.status(400).json({ error: "Invalid input", fields: parseFieldErrors(result.error) });
   }
 
   try {
-    const { data: config, error } = await supabase
+    const { data: existing } = await supabase
       .from("staking_config")
-      .insert({ ...result.data, is_active: true })
-      .select()
-      .single();
+      .select("id")
+      .eq("lock_days", result.data.lock_days)
+      .maybeSingle();
+
+    if (existing) {
+      return res.status(409).json({ error: "A lock period with this duration already exists" });
+    }
+
+    const { data: config, error } = await supabase.rpc("admin_update_staking_config", {
+      p_admin_id: req.user.id,
+      p_lock_days: result.data.lock_days,
+      p_reward_rate_bps: result.data.reward_rate_bps,
+      p_is_active: true,
+    });
 
     if (error) {
-      if (error.code === "23505") {
-        return res.status(409).json({ error: "A lock period with this duration already exists" });
+      const msg = error.message || "";
+      if (msg.includes("INVALID_LOCK_DAYS") || msg.includes("INVALID_REWARD_RATE_BPS")) {
+        return res.status(400).json({ error: "Invalid staking config parameters" });
       }
       return res.status(500).json({ error: "Failed to create staking config" });
     }
-
-    await recordAdminAudit(req.user.id, "staking_config_create", { metadata: { config_id: config.id } });
 
     return res.status(201).json({ ok: true, config });
   } catch (err) {
@@ -66,28 +97,40 @@ router.post("/config", limiter, async (req, res) => {
 });
 
 // ─── PATCH /api/admin/staking/config/:id ─────────────────────────────────────
-router.patch("/config/:id", limiter, async (req, res) => {
+router.patch("/config/:id", limiter, requirePermission("staking:write"), validateUuidParam("id"), async (req, res) => {
   const result = updateConfigSchema.safeParse(req.body);
   if (!result.success) {
     return res.status(400).json({ error: "Invalid input", fields: parseFieldErrors(result.error) });
   }
 
   try {
-    const { data: config, error } = await supabase
+    const { data: existing, error: fetchError } = await supabase
       .from("staking_config")
-      .update({ ...result.data, updated_at: new Date().toISOString() })
+      .select("id, lock_days, reward_rate_bps, is_active")
       .eq("id", req.params.id)
-      .select()
-      .single();
+      .maybeSingle();
 
-    if (error) {
+    if (fetchError) {
       return res.status(500).json({ error: "Failed to update staking config" });
     }
-    if (!config) {
+    if (!existing) {
       return res.status(404).json({ error: "Staking config not found" });
     }
 
-    await recordAdminAudit(req.user.id, "staking_config_update", { metadata: { config_id: req.params.id } });
+    const { data: config, error } = await supabase.rpc("admin_update_staking_config", {
+      p_admin_id: req.user.id,
+      p_lock_days: existing.lock_days,
+      p_reward_rate_bps: result.data.reward_rate_bps ?? existing.reward_rate_bps,
+      p_is_active: result.data.is_active ?? existing.is_active,
+    });
+
+    if (error) {
+      const msg = error.message || "";
+      if (msg.includes("INVALID_LOCK_DAYS") || msg.includes("INVALID_REWARD_RATE_BPS")) {
+        return res.status(400).json({ error: "Invalid staking config parameters" });
+      }
+      return res.status(500).json({ error: "Failed to update staking config" });
+    }
 
     return res.json({ ok: true, config });
   } catch (err) {
@@ -97,31 +140,117 @@ router.patch("/config/:id", limiter, async (req, res) => {
 });
 
 // ─── GET /api/admin/staking/stats ────────────────────────────────────────────
-router.get("/stats", limiter, async (_req, res) => {
+router.get("/stats", limiter, requirePermission("staking:read"), async (_req, res) => {
   try {
-    const [positionsResult, rewardsPoolResult] = await Promise.all([
-      supabase.from("staking_positions").select("amount, earned, status"),
-      supabase.from("rewards").select("amount").eq("status", "claimable"),
+    const [reportRes, activeCountRes] = await Promise.all([
+      supabase.rpc("admin_report_staking", { p_from: null, p_to: null }),
+      supabase.from("staking_positions").select("id", { count: "exact", head: true }).eq("status", "active"),
     ]);
 
-    const positions = positionsResult.data ?? [];
-    const activePositions = positions.filter((p) => p.status === "active");
-    const totalStaked = activePositions.reduce((sum, p) => sum + Number(p.amount), 0);
-    const totalEarned = positions.reduce((sum, p) => sum + Number(p.earned), 0);
-    const rewardPoolBalance = (rewardsPoolResult.data ?? []).reduce((sum, r) => sum + Number(r.amount), 0);
+    if (reportRes.error) throw reportRes.error;
+    const agg = reportRes.data ?? {};
 
     return res.json({
       ok: true,
       stats: {
-        totalStaked: totalStaked.toFixed(4),
-        activePositions: activePositions.length,
-        totalEarned: totalEarned.toFixed(4),
-        rewardPoolBalance: rewardPoolBalance.toFixed(4),
+        totalStaked: decimal(units(agg.totalStaked ?? "0"), 4),
+        activePositions: activeCountRes.count ?? Number(agg.byStatus?.active ?? 0),
+        totalEarned: decimal(units(agg.totalEarned ?? "0"), 4),
+        rewardPoolBalance: "0.0000",
+        rewardConfigEnabled: false,
       },
     });
   } catch (err) {
     console.error("Admin staking stats error:", err);
     return res.status(500).json({ error: "Failed to fetch staking stats" });
+  }
+});
+
+// ─── GET /api/admin/staking/positions ────────────────────────────────────────
+router.get("/positions", limiter, requirePermission("staking:read"), async (req, res) => {
+  const parsed = positionsQuerySchema.safeParse(req.query);
+  if (!parsed.success) {
+    return res.status(400).json({ error: "Invalid query parameters", fields: parseFieldErrors(parsed.error) });
+  }
+  const { status, page, limit } = parsed.data;
+  const offset = (page - 1) * limit;
+
+  try {
+    let query = supabase
+      .from("staking_positions")
+      .select(
+        "id, user_id, amount, lock_days, reward_rate_bps, earned, status, started_at, unlocks_at, created_at, profiles(display_name, email)",
+        { count: "exact" },
+      )
+      .order("created_at", { ascending: false })
+      .range(offset, offset + limit - 1);
+
+    if (status) query = query.eq("status", status);
+
+    const { data, count, error } = await query;
+    if (error) {
+      return res.status(500).json({ error: "Failed to fetch coin-lock positions" });
+    }
+
+    const total = count ?? 0;
+    return res.json({
+      ok: true,
+      positions: data ?? [],
+      total,
+      page,
+      totalPages: Math.ceil(total / limit),
+    });
+  } catch (err) {
+    console.error("Admin staking positions error:", err);
+    return res.status(500).json({ error: "Failed to fetch coin-lock positions" });
+  }
+});
+
+// ─── GET /api/admin/staking/blockchain ───────────────────────────────────────
+router.get("/blockchain", limiter, requirePermission("staking:read"), async (req, res) => {
+  const parsed = txQuerySchema.safeParse(req.query);
+  if (!parsed.success) {
+    return res.status(400).json({ error: "Invalid query parameters", fields: parseFieldErrors(parsed.error) });
+  }
+  const { status, page, limit } = parsed.data;
+  const offset = (page - 1) * limit;
+
+  try {
+    let query = supabase
+      .from("transactions")
+      .select("id, user_id, type, amount, symbol, usd_value, status, tx_hash, created_at, profiles(display_name, email)", {
+        count: "exact",
+      })
+      .not("tx_hash", "is", null)
+      .order("created_at", { ascending: false })
+      .range(offset, offset + limit - 1);
+
+    if (status) query = query.eq("status", status);
+
+    const { data, count, error } = await query;
+    if (error) {
+      return res.status(500).json({ error: "Failed to fetch blockchain transactions" });
+    }
+
+    const total = count ?? 0;
+    return res.json({
+      ok: true,
+      transactions: data ?? [],
+      total,
+      page,
+      totalPages: Math.ceil(total / limit),
+      contractConfig: {
+        chainId: appConfig.CHAIN_ID ?? 97,
+        rpcConfigured: Boolean(appConfig.RPC_URL),
+        tokenContract: appConfig.TOKEN_CONTRACT_ADDRESS || null,
+        lockContract: appConfig.LOCK_CONTRACT_ADDRESS || null,
+        treasuryWallet: appConfig.TREASURY_WALLET_ADDRESS || null,
+        confirmationsRequired: appConfig.CONFIRMATIONS_REQUIRED ?? 5,
+      },
+    });
+  } catch (err) {
+    console.error("Admin blockchain monitoring error:", err);
+    return res.status(500).json({ error: "Failed to fetch blockchain monitoring data" });
   }
 });
 

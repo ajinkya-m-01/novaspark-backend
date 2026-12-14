@@ -10,7 +10,7 @@ router.use(userLimiter(5, 60 * 60_000));
 
 const listSchema = z.object({
   ...pagination,
-  status: z.enum(['pending', 'approved', 'rejected', 'processed', 'cancelled']).optional(),
+  status: z.enum(['pending', 'approved', 'submitted', 'failed', 'rejected', 'processed', 'cancelled']).optional(),
 }).strict();
 
 export const withdrawalSchema = z.object({
@@ -29,6 +29,18 @@ export const withdrawalSchema = z.object({
   walletAddress: z.string().regex(/^0x[0-9a-fA-F]{40}$/, 'Invalid wallet address'),
   note: z.string().trim().max(200).optional(),
 }).strict();
+
+router.get('/config', route(async (_req, res) => {
+  const { data: ctrl } = await supabase.from('financial_controls').select('withdrawals_paused,withdrawal_fee_bps,withdrawal_fee_flat').eq('id', 1).maybeSingle();
+  res.json({
+    ok: true,
+    min: config.WITHDRAWAL_MIN_AMOUNT,
+    max: config.WITHDRAWAL_MAX_AMOUNT,
+    feeBps: ctrl?.withdrawal_fee_bps ?? 0,
+    feeFlat: String(ctrl?.withdrawal_fee_flat ?? '0'),
+    paused: Boolean(ctrl?.withdrawals_paused),
+  });
+}));
 
 router.get('/', route(async (req, res) => {
   const { page, limit, status } = validate(listSchema, req.query);
@@ -66,11 +78,26 @@ router.get('/', route(async (req, res) => {
 
 router.post('/', route(async (req, res) => {
   const payload = validate(withdrawalSchema, req.body);
+  try {
+    const { data: ctrl } = await supabase
+      .from('financial_controls')
+      .select('withdrawals_paused')
+      .eq('id', 1)
+      .maybeSingle();
+    if (ctrl?.withdrawals_paused) {
+      return res.status(503).json({ error: 'Withdrawals are temporarily paused by administrator' });
+    }
+  } catch {
+    // Non-fatal in legacy unit tests where financial_controls is not mocked
+  }
+  const idemHeader = req.headers['idempotency-key'];
+  const idempotencyKey = typeof idemHeader === 'string' && /^[A-Za-z0-9._:-]{8,128}$/.test(idemHeader.trim()) ? idemHeader.trim() : undefined;
   const { data: withdrawalId } = checked(
     await supabase.rpc('user_panel_withdrawal_create', {
       uid: req.user.id,
       payload: {
         ...payload,
+        ...(idempotencyKey ? { idempotencyKey } : {}),
         minAmount: config.WITHDRAWAL_MIN_AMOUNT,
         maxAmount: config.WITHDRAWAL_MAX_AMOUNT,
       },

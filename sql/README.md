@@ -30,6 +30,8 @@ For an **existing database**, apply only the incremental migrations that have no
 | 14 | `0015_cleanup_functions.sql` | Adds `cleanup_expired_email_otps()`, `cleanup_expired_auth_nonces()`, and `cleanup_expired_tokens()` (service_role only) + `pg_cron` instructions. | Included in `BASELINE.sql`. | `SELECT EXISTS (SELECT 1 FROM pg_proc WHERE pronamespace='public'::regnamespace AND proname='cleanup_expired_tokens') AS applied;` |
 | 15 | `0016_report_aggregates.sql` | Adds SQL aggregate RPCs (`get_user_dashboard_stats`, `get_user_rewards_summary`, `get_staking_summary`, `get_admin_dashboard_stats`, `admin_report_*`) to avoid 1000-row limits. | Included in `BASELINE.sql`. | `SELECT EXISTS (SELECT 1 FROM pg_proc WHERE pronamespace='public'::regnamespace AND proname='get_staking_summary') AND EXISTS (SELECT 1 FROM pg_proc WHERE pronamespace='public'::regnamespace AND proname='admin_report_users') AS applied;` |
 | 16 | `0017_data_and_referral_fixes.sql` | Backfills `sponsor_id` from `referred_by` and missing `unique_user_id`; sets `wallets.chain_id` default 97; enforces one primary wallet per user. | Needs `sponsor_id`/`unique_user_id` (`0003`/`0010`). Included in `BASELINE.sql` (backfills omitted there). | `SELECT to_regclass('public.idx_wallets_one_primary_per_user') IS NOT NULL AND NOT EXISTS (SELECT 1 FROM public.profiles WHERE unique_user_id IS NULL) AS applied;` |
+| 17 | `0018_security_hardening.sql` | Removes permissive `audit_logs`/`admin_audit_log` client INSERT policies; locks `email_otps` + adds atomic `otp_claim_attempt`/`otp_consume`; hardens `handle_new_user()`, `ensure_wallet_user_profile()`, `sync_profile_sponsor()` trigger, and referral counting; adds atomic `admin_kyc_review`, `admin_update_staking_config`, `admin_upsert_presale_round`, `ledger_credit_deposit`, `ledger_admin_adjustment`, `ledger_reconcile_user`, `ledger_reconcile_summary`; adds financial sign/non-negative CHECK constraints and lowercase `tx_hash` unique indexes. | Needs `0003`–`0017`. Included in `BASELINE.sql`. | `SELECT EXISTS (SELECT 1 FROM pg_proc WHERE pronamespace='public'::regnamespace AND proname='otp_claim_attempt') AND EXISTS (SELECT 1 FROM pg_proc WHERE pronamespace='public'::regnamespace AND proname='ledger_reconcile_summary') AS applied;` |
+| 18 | `0019_database_coverage.sql` | Adds `membership_history`, `payment_verifications`, `membership_upgrade_requests`, `donations`, `token_supply_snapshots`, `get_user_financial_summary(uuid)`, and `admin_reconcile_token_supply(...)`. Preserves the 5-tier staking model; excludes unapproved 7-level compensation. | Needs `0013` and `0018`. Included in `BASELINE.sql`. | `SELECT to_regclass('public.donations') IS NOT NULL AND to_regclass('public.payment_verifications') IS NOT NULL AND to_regclass('public.token_supply_snapshots') IS NOT NULL AS applied;` |
 
 ---
 
@@ -51,3 +53,25 @@ Run [`verify_schema.sql`](./verify_schema.sql) (read-only `SELECT`s) in the Supa
    );
    ```
 3. Alternatively, enable the optional in-process backend job by setting `ENABLE_CLEANUP_JOB=true` in the backend environment.
+
+---
+
+## Rollback & Recovery Notes (`0018` & `0019`)
+
+- **Pre-migration**: Take a Supabase point-in-time backup / snapshot and run `verify_schema.sql` to record the current live state.
+- **0018 constraints**: Before applying `0018_security_hardening.sql` on an existing database, verify no legacy rows violate the new CHECK constraints (e.g. negative amounts, `unlocks_at <= started_at`, or self-referrals `sponsor_id = id`).
+- **Rollback**:
+  - `0018` functions/triggers/constraints can be reverted non-destructively via `DROP TRIGGER IF EXISTS trg_profiles_sync_sponsor ON public.profiles;`, `DROP FUNCTION IF EXISTS ...`, and `ALTER TABLE ... DROP CONSTRAINT IF EXISTS ...` without losing any row data.
+  - `0019` only adds new tables (`membership_history`, `payment_verifications`, `membership_upgrade_requests`, `donations`, `token_supply_snapshots`) and read/reconciliation RPCs; existing tables and data are untouched.
+
+---
+
+## `0024` Presale, Transfers, Allocations/Vesting & Payout Pipeline
+
+Additive and idempotent (safe to apply twice; verified on PGlite on top of `BASELINE.sql`). **Not applied to any hosted Supabase project** — apply to a staging project first, then run `verify_schema.sql`.
+
+- **New tables** (RLS on, no client grants; service-role RPCs only): `used_tx_hashes`, `idempotency_records`, `financial_events` (append-only), `presale_settings`, `token_purchases`, `token_allocations` (7 unapproved drafts seeded, 10,000,000 cap trigger), `vesting_schedules`, `vesting_release_events`, `token_transfers`, `background_jobs`, `blockchain_events`, `reserve_snapshots`, `financial_reconciliation_runs`.
+- **Changed**: `withdrawal_requests` gains `submitted`/`failed` statuses plus fee, attempt and second-approver columns; `financial_controls` gains pause/payout/fee/dual-approval controls; `user_panel_withdrawal_create` and `admin_withdrawal_mark_paid` are replaced with the same signatures (fee, pause check, idempotency, tx-hash replay protection).
+- **Pre-flight**: no legacy `withdrawal_requests.status` value outside the original set should exist (the CHECK is re-created).
+- **Rollback**: new tables can be dropped (`DROP TABLE ... CASCADE`) without touching existing data; restore the previous two function bodies from `0023`/`BASELINE` history and re-create the original status CHECK. Take a point-in-time backup first.
+- No pricing, allocation, vesting duration, fee or valuation figure is seeded: every gate starts closed and every number is entered by an administrator with an approval reference.

@@ -6,8 +6,17 @@ import { verifyMessage } from "viem";
 import { z } from "zod";
 import { isValidPhoneNumber } from "libphonenumber-js";
 import { supabase, createAuthClient } from "../supabase.js";
-import { requireAuth, optionalAuth } from "../middleware/auth.js";
-import { authLimiter, otpSendLimiter, otpVerifyLimiters } from "../middleware/rateLimit.js";
+import { requireAuth, optionalAuth, setSessionCookies, clearSessionCookies } from "../middleware/auth.js";
+import {
+  authLimiter,
+  loginIpLimiter,
+  loginAccountLimiter,
+  registerLimiter,
+  forgotPasswordLimiter,
+  walletAuthLimiter,
+  otpSendLimiter,
+  otpVerifyLimiters,
+} from "../middleware/rateLimit.js";
 import { RESTRICTED_COUNTRY_CODES } from "../config/restricted-countries.js";
 import { config } from "../config.js";
 
@@ -18,24 +27,29 @@ function base64url(buf) {
   return buf.toString("base64").replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
 }
 
-function generateJWT(userId, email, userMetadata = {}) {
+function generateJWT(
+  userId,
+  email,
+  userMetadata = {},
+  { expiresIn = 3600, provider = "email", amrMethod = "password" } = {}
+) {
   const now = Math.floor(Date.now() / 1000);
   const header = base64url(Buffer.from(JSON.stringify({ alg: "HS256", typ: "JWT" })));
   const payload = base64url(
     Buffer.from(
       JSON.stringify({
         aud: "authenticated",
-        exp: now + 3600,
+        exp: now + expiresIn,
         iat: now,
         iss: "supabase",
         sub: userId,
         email,
         phone: "",
-        app_metadata: { provider: "email", providers: ["email"] },
+        app_metadata: { provider, providers: [provider] },
         user_metadata: userMetadata,
         role: "authenticated",
         aal: "aal1",
-        amr: [{ method: "password", timestamp: now }],
+        amr: [{ method: amrMethod, timestamp: now }],
         session_id: crypto.randomUUID(),
         is_anonymous: false,
       })
@@ -178,6 +192,14 @@ async function issueOtp(destination, type) {
   const codeHash = await bcrypt.hash(code, 10);
   const expiresAt = new Date(Date.now() + 10 * 60 * 1000).toISOString();
 
+  // Invalidate any prior unconsumed OTPs for this destination and type.
+  await supabase
+    .from("email_otps")
+    .update({ consumed: true })
+    .eq("destination", destination)
+    .eq("type", type)
+    .eq("consumed", false);
+
   const { data: row } = await supabase
     .from("email_otps")
     .insert({ destination, code_hash: codeHash, type, expires_at: expiresAt })
@@ -234,7 +256,7 @@ const REGISTER_GENERIC = {
   message: "If the details are valid, we sent a 6-digit verification code to your email.",
 };
 
-router.post("/register", async (req, res) => {
+router.post("/register", registerLimiter, async (req, res) => {
   const result = registerSchema.safeParse(req.body);
   if (!result.success) {
     const fields = {};
@@ -420,7 +442,7 @@ router.get("/referral/:code", async (req, res) => {
 });
 
 // ─── POST /api/auth/login ──────────────────────────────────────────────────────
-router.post("/login", async (req, res) => {
+router.post("/login", loginIpLimiter, loginAccountLimiter, async (req, res) => {
   const result = loginSchema.safeParse(req.body);
   if (!result.success) {
     return res.status(400).json({ error: "Invalid email or password" });
@@ -433,6 +455,7 @@ router.post("/login", async (req, res) => {
     const { data, error } = await authClient.auth.signInWithPassword({ email, password });
 
     if (error || !data?.session) {
+      await recordAuditLog(null, "auth.login_failed", { email }, req.ip);
       // Supabase only reports "not confirmed" when the password was correct, so this
       // does not reveal whether an arbitrary email has an account.
       if (error?.code === "email_not_confirmed" || error?.message === "Email not confirmed") {
@@ -465,6 +488,7 @@ router.post("/login", async (req, res) => {
     }
 
     await recordAuditLog(data.user.id, "auth.login", { email }, req.ip);
+    setSessionCookies(res, data.session.access_token, data.session.expires_in ?? 3600);
 
     return res.json({
       ok: true,
@@ -578,7 +602,7 @@ async function getAndConsumeNonce(address, submittedNonce) {
 }
 
 // ─── POST /api/auth/nonce ─────────────────────────────────────────────────────
-router.post("/nonce", async (req, res) => {
+router.post("/nonce", walletAuthLimiter, async (req, res) => {
   const result = nonceSchema.safeParse(req.body);
   if (!result.success) {
     return res.status(400).json({ error: "Valid 0x wallet address required" });
@@ -601,7 +625,7 @@ router.post("/nonce", async (req, res) => {
 });
 
 // ─── POST /api/auth/verify-wallet ─────────────────────────────────────────────
-router.post("/verify-wallet", optionalAuth, async (req, res) => {
+router.post("/verify-wallet", walletAuthLimiter, optionalAuth, async (req, res) => {
   const result = verifyWalletSchema.safeParse(req.body);
   if (!result.success) {
     return res.status(400).json({ error: "Valid address, nonce, message and signature required" });
@@ -647,6 +671,7 @@ router.post("/verify-wallet", optionalAuth, async (req, res) => {
     let targetUserId = req.user?.id;
     let session = null;
     let user = req.user || null;
+    let walletProfile = null;
 
     if (!targetUserId) {
       const walletEmail = `${address}@wallet.${siweDomain()}`;
@@ -654,12 +679,13 @@ router.post("/verify-wallet", optionalAuth, async (req, res) => {
 
       if (!walletUserId) {
         // Random password, never derived from public data and never stored by us.
+        const displayName = `Wallet ${address.slice(0, 6)}...${address.slice(-4)}`;
         const { data: createData, error: createErr } = await supabase.auth.admin.createUser({
           email: walletEmail,
           password: crypto.randomBytes(32).toString("base64url"),
           email_confirm: true,
           user_metadata: {
-            display_name: `Wallet ${address.slice(0, 6)}...${address.slice(-4)}`,
+            display_name: displayName,
             wallet_address: address,
           },
         });
@@ -669,6 +695,26 @@ router.post("/verify-wallet", optionalAuth, async (req, res) => {
         }
         walletUserId = createData.user.id;
         user = createData.user;
+
+        const { error: ensureErr } = await supabase.rpc("ensure_wallet_user_profile", {
+          p_user_id: walletUserId,
+          p_wallet_address: address,
+          p_chain_id: config.CHAIN_ID,
+          p_referred_by: null,
+        });
+
+        if (ensureErr) {
+          console.error("Wallet profile creation failed:", ensureErr.message);
+          try {
+            await supabase.auth.admin.deleteUser(walletUserId);
+          } catch (delErr) {
+            console.error("Failed to rollback wallet auth user:", delErr?.message);
+          }
+          if ((ensureErr.message || "").includes("WALLET_ALREADY_LINKED")) {
+            return res.status(409).json({ error: "This wallet address is already linked to another account." });
+          }
+          return res.status(500).json({ error: "Failed to create account profile" });
+        }
       } else {
         const { data: found } = await supabase.auth.admin.getUserById(walletUserId);
         user = found?.user || null;
@@ -676,53 +722,59 @@ router.post("/verify-wallet", optionalAuth, async (req, res) => {
       }
 
       targetUserId = walletUserId;
-      // Signature proves ownership: issue our own session token (no password login).
-      const token = generateJWT(user.id, user.email || walletEmail, user.user_metadata || {});
-      session = { access_token: token, token_type: "bearer", expires_in: 3600 };
     }
 
+    // Check account status BEFORE issuing session or updating wallets
     if (targetUserId) {
-      try {
-        await supabase
-          .from("wallets")
-          .update({ is_primary: false })
-          .eq("user_id", targetUserId)
-          .eq("is_primary", true);
+      if (!walletProfile) {
+        const { data: profile, error: profileErr } = await supabase
+          .from("profiles")
+          .select("*")
+          .eq("id", targetUserId)
+          .maybeSingle();
 
-        await supabase.from("wallets").upsert(
-          {
-            user_id: targetUserId,
-            address,
-            chain_id: config.CHAIN_ID,
-            is_primary: true,
-            verified_at: new Date().toISOString(),
-          },
-          { onConflict: "user_id,address,chain_id" }
-        );
-      } catch (err) {
-        console.warn("Could not upsert wallet record:", err?.message);
+        if (profileErr) {
+          console.error("Wallet profile lookup error:", profileErr.message);
+          return res.status(500).json({ error: "Failed to verify account status" });
+        }
+        walletProfile = profile;
+      }
+
+      if (walletProfile && walletProfile.status !== "active") {
+        return res.status(403).json({
+          error: `Account ${walletProfile.status}`,
+          status: walletProfile.status,
+        });
+      }
+
+      const { error: linkErr } = await supabase.rpc("ensure_wallet_user_profile", {
+        p_user_id: targetUserId,
+        p_wallet_address: address,
+        p_chain_id: config.CHAIN_ID,
+        p_referred_by: null,
+      });
+      if (linkErr) {
+        if ((linkErr.message || "").includes("WALLET_ALREADY_LINKED")) {
+          return res.status(409).json({ error: "This wallet address is already linked to another account." });
+        }
+        console.warn("Could not upsert wallet record:", linkErr.message);
+      }
+
+      if (!req.user?.id) {
+        const walletEmail = `${address}@wallet.${siweDomain()}`;
+        // Signature proves ownership: issue our own session token (no password login).
+        const token = generateJWT(user.id, user.email || walletEmail, user.user_metadata || {}, {
+          provider: "wallet",
+          amrMethod: "siwe",
+        });
+        session = { access_token: token, token_type: "bearer", expires_in: 3600 };
+        setSessionCookies(res, token, 3600);
       }
 
       await recordAuditLog(targetUserId, "wallet.verify", { address }, req.ip);
     }
 
-    // Check account status if user exists
-    if (targetUserId) {
-      const { data: profile } = await supabase
-        .from("profiles")
-        .select("status")
-        .eq("id", targetUserId)
-        .maybeSingle();
-
-      if (profile && profile.status !== "active") {
-        return res.status(403).json({
-          error: `Account ${profile.status}`,
-          status: profile.status,
-        });
-      }
-    }
-
-    return res.json({ ok: true, address, verified: true, session, user });
+    return res.json({ ok: true, address, verified: true, session, user, profile: walletProfile });
   } catch (err) {
     console.error("Error verifying wallet signature:", err);
     return res.status(500).json({ error: "Failed to verify signature" });
@@ -765,35 +817,42 @@ router.post("/otp/verify", ...otpVerifyLimiters, async (req, res) => {
   const { destination, code, type } = result.data;
 
   try {
-    const { data: otp } = await supabase
-      .from("email_otps")
-      .select("*")
-      .eq("destination", destination)
-      .eq("type", type)
-      .eq("consumed", false)
-      .gt("expires_at", new Date().toISOString())
-      .order("created_at", { ascending: false })
-      .limit(1)
-      .maybeSingle();
+    const { data: claim, error: claimErr } = await supabase.rpc("otp_claim_attempt", {
+      p_destination: destination,
+      p_type: type,
+      p_max_attempts: OTP_MAX_ATTEMPTS,
+    });
 
-    if (!otp) {
+    if (claimErr) {
+      console.error("OTP claim attempt error:", claimErr.message);
+      return res.status(500).json({ error: "Failed to verify code" });
+    }
+
+    if (!claim?.found) {
       return res.status(400).json({ error: "No active OTP found. Please request a new code." });
     }
 
-    // Count this attempt, then lock the code once the limit is exceeded
-    const newAttempts = otp.attempts + 1;
-    await supabase.from("email_otps").update({ attempts: newAttempts }).eq("id", otp.id);
-
-    if (newAttempts > OTP_MAX_ATTEMPTS) {
-      await supabase.from("email_otps").update({ consumed: true }).eq("id", otp.id);
+    if (claim.locked) {
       return res.status(429).json({ error: "Too many attempts. Please request a new code." });
     }
 
-    const match = await bcrypt.compare(code, otp.code_hash);
+    const match = await bcrypt.compare(code, claim.code_hash);
     if (!match) {
       return res
         .status(400)
-        .json({ error: "Invalid code", attemptsRemaining: OTP_MAX_ATTEMPTS - newAttempts });
+        .json({ error: "Invalid code", attemptsRemaining: claim.attempts_remaining });
+    }
+
+    const { data: consumed, error: consumeErr } = await supabase.rpc("otp_consume", {
+      p_otp_id: claim.otp_id,
+    });
+
+    if (consumeErr) {
+      console.error("OTP consume error:", consumeErr.message);
+      return res.status(500).json({ error: "Failed to verify code" });
+    }
+    if (!consumed) {
+      return res.status(409).json({ error: "Verification code already used" });
     }
 
     if (type === "register") {
@@ -819,9 +878,73 @@ router.post("/otp/verify", ...otpVerifyLimiters, async (req, res) => {
         .update({ email_verified: true, email_verified_at: new Date().toISOString() })
         .eq("id", profile.id);
       await recordAuditLog(profile.id, "auth.email_verified", { email: destination }, req.ip);
+      return res.json({ verified: true });
     }
 
-    await supabase.from("email_otps").update({ consumed: true }).eq("id", otp.id);
+    if (type === "login") {
+      const { data: profile, error: profileErr } = await supabase
+        .from("profiles")
+        .select("*")
+        .eq("email", destination)
+        .maybeSingle();
+      if (profileErr) {
+        return res.status(500).json({ error: "Failed to verify code" });
+      }
+      if (!profile) {
+        return res.status(400).json({ error: "No active OTP found. Please request a new code." });
+      }
+      if (profile.status !== "active") {
+        return res.status(403).json({ error: `Account ${profile.status}`, status: profile.status });
+      }
+      if (!profile.email_verified) {
+        return res.status(403).json({
+          error: "Please verify your email to continue.",
+          code: "EMAIL_NOT_VERIFIED",
+        });
+      }
+      const token = generateJWT(
+        profile.id,
+        profile.email || destination,
+        { display_name: profile.display_name },
+        { provider: "email", amrMethod: "otp" }
+      );
+      const session = { access_token: token, token_type: "bearer", expires_in: 3600 };
+      await recordAuditLog(profile.id, "auth.otp_login", { email: destination }, req.ip);
+      return res.json({
+        verified: true,
+        ok: true,
+        session,
+        user: { id: profile.id, email: profile.email || destination },
+        profile,
+      });
+    }
+
+    if (type === "reset") {
+      const { data: profile, error: profileErr } = await supabase
+        .from("profiles")
+        .select("id, email, display_name, status")
+        .eq("email", destination)
+        .maybeSingle();
+      if (profileErr) {
+        return res.status(500).json({ error: "Failed to verify code" });
+      }
+      if (!profile) {
+        return res.status(400).json({ error: "No active OTP found. Please request a new code." });
+      }
+      if (profile.status !== "active") {
+        return res.status(403).json({ error: `Account ${profile.status}`, status: profile.status });
+      }
+      const resetToken = generateJWT(
+        profile.id,
+        profile.email || destination,
+        { display_name: profile.display_name },
+        { expiresIn: 600, provider: "email", amrMethod: "otp" }
+      );
+      const session = { access_token: resetToken, token_type: "bearer", expires_in: 600 };
+      await recordAuditLog(profile.id, "auth.otp_reset_verified", { email: destination }, req.ip);
+      return res.json({ verified: true, ok: true, session, resetToken });
+    }
+
     return res.json({ verified: true });
   } catch (err) {
     console.error("Error in /otp/verify:", err?.message);
@@ -830,7 +953,7 @@ router.post("/otp/verify", ...otpVerifyLimiters, async (req, res) => {
 });
 
 // ─── POST /api/auth/forgot-password ───────────────────────────────────────────
-router.post("/forgot-password", async (req, res) => {
+router.post("/forgot-password", forgotPasswordLimiter, async (req, res) => {
   const parsed = forgotPasswordSchema.safeParse(req.body);
   if (!parsed.success) {
     return res.status(400).json({ error: "A valid email is required" });
@@ -877,6 +1000,88 @@ router.post("/reset-password", requireAuth, async (req, res) => {
   }
 });
 
+// ─── POST /api/auth/change-password ───────────────────────────────────────────
+const changePasswordSchema = z.object({
+  currentPassword: z.string().min(1, "Current password is required"),
+  newPassword: passwordSchema,
+});
+
+router.post("/change-password", requireAuth, async (req, res) => {
+  const parsed = changePasswordSchema.safeParse(req.body);
+  if (!parsed.success) {
+    return res.status(400).json({ error: parsed.error.issues[0]?.message || "Invalid input" });
+  }
+  const { currentPassword, newPassword } = parsed.data;
+  try {
+    const authClient = authDeps.createAuthClient();
+    const { error: verifyErr } = await authClient.auth.signInWithPassword({
+      email: req.user.email,
+      password: currentPassword,
+    });
+    if (verifyErr) {
+      return res.status(401).json({ error: "Current password is incorrect" });
+    }
+
+    const { error: updateErr } = await supabase.auth.admin.updateUserById(req.user.id, {
+      password: newPassword,
+    });
+    if (updateErr) {
+      return res.status(400).json({ error: "Failed to update password" });
+    }
+    await recordAuditLog(req.user.id, "auth.change_password", {}, req.ip);
+    return res.json({ ok: true, message: "Password updated successfully" });
+  } catch (err) {
+    console.error("Error in /change-password:", err);
+    return res.status(500).json({ error: "Failed to update password" });
+  }
+});
+
+// ─── POST /api/auth/reauthenticate ────────────────────────────────────────────
+const reauthSchema = z.object({
+  currentPassword: z.string().min(1, "Current password is required"),
+});
+
+router.post("/reauthenticate", requireAuth, async (req, res) => {
+  const parsed = reauthSchema.safeParse(req.body);
+  if (!parsed.success) {
+    return res.status(400).json({ error: parsed.error.issues[0]?.message || "Invalid input" });
+  }
+  try {
+    const authClient = authDeps.createAuthClient();
+    const { error: verifyErr } = await authClient.auth.signInWithPassword({
+      email: req.user.email,
+      password: parsed.data.currentPassword,
+    });
+    if (verifyErr) {
+      await recordAuditLog(req.user.id, "auth.reauthenticate_failed", {}, req.ip);
+      return res.status(401).json({ error: "Current password is incorrect" });
+    }
+    const reauthToken = generateJWT(
+      req.user.id,
+      req.user.email,
+      { reauth: true },
+      { expiresIn: 300, amrMethod: "reauth" }
+    );
+    await recordAuditLog(req.user.id, "auth.reauthenticate", {}, req.ip);
+    return res.json({ ok: true, reauthToken, expiresIn: 300 });
+  } catch (err) {
+    console.error("Error in /reauthenticate:", err);
+    return res.status(500).json({ error: "Reauthentication failed" });
+  }
+});
+
+// ─── POST /api/auth/logout-all ────────────────────────────────────────────────
+router.post("/logout-all", requireAuth, async (req, res) => {
+  try {
+    await supabase.auth.admin.signOut(req.user.id, "global");
+    await recordAuditLog(req.user.id, "auth.logout_all", {}, req.ip);
+  } catch (e) {
+    console.warn("logout-all warning:", e?.message);
+  }
+  clearSessionCookies(res);
+  return res.json({ ok: true });
+});
+
 // ─── POST /api/auth/logout ─────────────────────────────────────────────────────
 router.post("/logout", optionalAuth, async (req, res) => {
   if (req.user?.id) {
@@ -887,6 +1092,7 @@ router.post("/logout", optionalAuth, async (req, res) => {
     }
     await recordAuditLog(req.user.id, "auth.logout", {}, req.ip);
   }
+  clearSessionCookies(res);
   return res.json({ ok: true });
 });
 

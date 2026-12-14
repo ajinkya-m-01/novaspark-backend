@@ -1,9 +1,17 @@
 import { Router } from "express";
 import { z } from "zod";
 import { supabase } from "../../supabase.js";
-import { adminLimiter, recordAdminAudit, parseFieldErrors, MAX_LIMIT } from "./_helpers.js";
-
+import {
+  adminLimiter,
+  MAX_LIMIT,
+  parseFieldErrors,
+  recordAdminAudit,
+  requirePermission,
+  sanitizeSearch,
+  validateUuidParam,
+} from "./_helpers.js";
 import { signedAttachments } from "../../lib/storage.js";
+
 const router = Router();
 const limiter = adminLimiter(60);
 
@@ -23,12 +31,32 @@ const updateTicketSchema = z.object({
 });
 
 const replySchema = z.object({
-  message: z.string().min(1).max(5000),
+  message: z.string().trim().min(1).max(5000),
   is_internal: z.boolean().default(false),
 });
 
+// ─── GET /api/admin/support/agents ───────────────────────────────────────────
+router.get("/agents", limiter, requirePermission("support:read"), async (_req, res) => {
+  try {
+    const { data, error } = await supabase
+      .from("profiles")
+      .select("id, display_name, email, role")
+      .in("role", ["admin", "moderator"])
+      .eq("status", "active")
+      .order("display_name", { ascending: true });
+
+    if (error) {
+      return res.status(500).json({ error: "Failed to fetch support agents" });
+    }
+    return res.json({ ok: true, agents: data ?? [] });
+  } catch (err) {
+    console.error("Admin support agents error:", err);
+    return res.status(500).json({ error: "Failed to fetch support agents" });
+  }
+});
+
 // ─── GET /api/admin/support/tickets ──────────────────────────────────────────
-router.get("/tickets", limiter, async (req, res) => {
+router.get("/tickets", limiter, requirePermission("support:read"), async (req, res) => {
   const parsed = listQuerySchema.safeParse(req.query);
   if (!parsed.success) {
     return res.status(400).json({ error: "Invalid query parameters", fields: parseFieldErrors(parsed.error) });
@@ -46,7 +74,8 @@ router.get("/tickets", limiter, async (req, res) => {
     if (status) query = query.eq("status", status);
     if (priority) query = query.eq("priority", priority);
     if (assigned_to) query = query.eq("assigned_to", assigned_to);
-    if (search) query = query.ilike("subject", `%${search}%`);
+    const cleanSearch = sanitizeSearch(search);
+    if (cleanSearch) query = query.ilike("subject", `%${cleanSearch}%`);
 
     const { data: tickets, count, error } = await query;
     if (error) {
@@ -69,7 +98,7 @@ router.get("/tickets", limiter, async (req, res) => {
 });
 
 // ─── GET /api/admin/support/tickets/:id ──────────────────────────────────────
-router.get("/tickets/:id", limiter, async (req, res) => {
+router.get("/tickets/:id", limiter, requirePermission("support:read"), validateUuidParam("id"), async (req, res) => {
   try {
     const [ticketResult, messagesResult] = await Promise.all([
       supabase
@@ -88,7 +117,14 @@ router.get("/tickets/:id", limiter, async (req, res) => {
       return res.status(404).json({ error: "Ticket not found" });
     }
 
-    return res.json({ ok: true, ticket: ticketResult.data, messages: await Promise.all((messagesResult.data ?? []).map(async m=>({...m,attachments:await signedAttachments(m.attachments ?? [])}))) });
+    const messages = await Promise.all(
+      (messagesResult.data ?? []).map(async (m) => ({
+        ...m,
+        attachments: await signedAttachments(m.attachments ?? []),
+      })),
+    );
+
+    return res.json({ ok: true, ticket: ticketResult.data, messages });
   } catch (err) {
     console.error("Admin ticket detail error:", err);
     return res.status(500).json({ error: "Failed to fetch ticket" });
@@ -96,7 +132,7 @@ router.get("/tickets/:id", limiter, async (req, res) => {
 });
 
 // ─── PATCH /api/admin/support/tickets/:id ────────────────────────────────────
-router.patch("/tickets/:id", limiter, async (req, res) => {
+router.patch("/tickets/:id", limiter, requirePermission("support:write"), validateUuidParam("id"), async (req, res) => {
   const result = updateTicketSchema.safeParse(req.body);
   if (!result.success) {
     return res.status(400).json({ error: "Invalid input", fields: parseFieldErrors(result.error) });
@@ -108,13 +144,24 @@ router.patch("/tickets/:id", limiter, async (req, res) => {
       .update({ ...result.data, updated_at: new Date().toISOString() })
       .eq("id", req.params.id)
       .select()
-      .single();
+      .maybeSingle();
 
     if (error) {
       return res.status(500).json({ error: "Failed to update ticket" });
     }
     if (!ticket) {
       return res.status(404).json({ error: "Ticket not found" });
+    }
+
+    if (result.data.status === "resolved") {
+      await supabase.from("notifications").insert({
+        user_id: ticket.user_id,
+        title: "Your support ticket has been resolved",
+        message: `Ticket "${ticket.subject}" was marked as resolved.`,
+        type: "success",
+        link: `/support/${ticket.id}`,
+        link_type: "support",
+      });
     }
 
     await recordAdminAudit(req.user.id, "ticket_update", {
@@ -130,7 +177,7 @@ router.patch("/tickets/:id", limiter, async (req, res) => {
 });
 
 // ─── POST /api/admin/support/tickets/:id/reply ───────────────────────────────
-router.post("/tickets/:id/reply", limiter, async (req, res) => {
+router.post("/tickets/:id/reply", limiter, requirePermission("support:write"), validateUuidParam("id"), async (req, res) => {
   const result = replySchema.safeParse(req.body);
   if (!result.success) {
     return res.status(400).json({ error: "Invalid input", fields: parseFieldErrors(result.error) });
@@ -142,12 +189,16 @@ router.post("/tickets/:id/reply", limiter, async (req, res) => {
   try {
     const { data: ticket } = await supabase
       .from("support_tickets")
-      .select("id, user_id")
+      .select("id, user_id, status")
       .eq("id", ticketId)
       .maybeSingle();
 
     if (!ticket) {
       return res.status(404).json({ error: "Ticket not found" });
+    }
+
+    if (ticket.status === "closed") {
+      return res.status(409).json({ error: "Cannot reply to a closed ticket" });
     }
 
     const { data: reply, error } = await supabase

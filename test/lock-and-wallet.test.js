@@ -49,9 +49,25 @@ const noopQuery = () => {
   return q;
 };
 async function withServer(fn) {
-  const origFrom = supabase.from, origAdmin = supabase.auth.admin;
+  const origFrom = supabase.from, origRpc = supabase.rpc, origAdmin = supabase.auth.admin;
   const created = [];
   const nonces = [];
+  supabase.rpc = async (name, args) => {
+    if (name === "ensure_wallet_user_profile") {
+      return {
+        data: {
+          profile_id: args.p_user_id,
+          unique_user_id: "UID100001",
+          referral_code: "NSP-WALLET01",
+          wallet_id: "w-1",
+          wallet_address: args.p_wallet_address,
+          is_primary: true,
+        },
+        error: null,
+      };
+    }
+    return { data: null, error: null };
+  };
   supabase.from = (table) => {
     if (table !== "auth_nonces") return noopQuery();
     const state = { op: null, filters: {}, payload: null };
@@ -89,7 +105,7 @@ async function withServer(fn) {
   };
   try { await fn({ post, created }); } finally {
     server.closeAllConnections(); await new Promise((r) => server.close(r));
-    supabase.from = origFrom; supabase.auth.admin = origAdmin;
+    supabase.from = origFrom; supabase.rpc = origRpc; supabase.auth.admin = origAdmin;
   }
 }
 

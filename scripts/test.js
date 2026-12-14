@@ -4,5 +4,6 @@ import { spawn } from 'node:child_process';
 import { readdirSync } from 'node:fs';
 
 const files = readdirSync('test').filter((f) => f.endsWith('.test.js') && f !== 'backend.test.js').sort().map((f) => `test/${f}`);
-const child = spawn(process.execPath, ['--test', ...files], { stdio: 'inherit', env: process.env });
+const env = { ...process.env, NODE_ENV: process.env.NODE_ENV || 'test' };
+const child = spawn(process.execPath, ['--test', ...files], { stdio: 'inherit', env });
 child.once('exit', (code) => { process.exitCode = code ?? 1; });

@@ -1,7 +1,7 @@
 import { Router } from "express";
 import { z } from "zod";
 import { supabase } from "../../supabase.js";
-import { adminLimiter, parseFieldErrors, MAX_LIMIT } from "./_helpers.js";
+import { adminLimiter, parseFieldErrors, MAX_LIMIT, requirePermission } from "./_helpers.js";
 
 const router = Router();
 const limiter = adminLimiter(60);
@@ -17,7 +17,7 @@ const listQuerySchema = z.object({
 });
 
 // ─── GET /api/admin/audit-log ────────────────────────────────────────────────
-router.get("/", limiter, async (req, res) => {
+router.get("/", limiter, requirePermission("audit:read"), async (req, res) => {
   const parsed = listQuerySchema.safeParse(req.query);
   if (!parsed.success) {
     return res.status(400).json({ error: "Invalid query parameters", fields: parseFieldErrors(parsed.error) });

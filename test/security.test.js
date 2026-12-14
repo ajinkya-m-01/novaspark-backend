@@ -488,11 +488,10 @@ test("OTP: code is never returned in the /otp/verify response", async () => {
 });
 
 test("OTP: after 5 wrong attempts, OTP is locked → 429", async () => {
-  let attempts = 5;
-  resolveQuery = (table) => {
-    if (table === "email_otps") {
+  rpcResult = (name) => {
+    if (name === "otp_claim_attempt") {
       return {
-        data: { id: randomUUID(), attempts, code_hash: "$2b$10$placeholder" },
+        data: { found: true, locked: true, otp_id: randomUUID(), attempts: 6, attempts_remaining: 0 },
         error: null,
       };
     }

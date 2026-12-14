@@ -13,7 +13,14 @@ WITH expected_tables(table_name) AS (
     ('portfolio_snapshots'), ('announcements'), ('kyc_submissions'),
     ('presale_rounds'), ('staking_config'), ('withdrawal_requests'),
     ('support_tickets'), ('support_messages'), ('membership_tiers'),
-    ('ledger_entries')
+    ('ledger_entries'),
+    ('membership_history'), ('payment_verifications'),
+    ('membership_upgrade_requests'), ('donations'),
+    ('token_supply_snapshots'),
+    ('used_tx_hashes'), ('idempotency_records'), ('financial_events'), ('presale_settings'),
+    ('token_purchases'), ('token_allocations'), ('vesting_schedules'), ('vesting_release_events'),
+    ('token_transfers'), ('background_jobs'), ('blockchain_events'), ('reserve_snapshots'),
+    ('financial_reconciliation_runs')
 )
 SELECT
   e.table_name,
@@ -41,7 +48,9 @@ WITH expected_columns(table_name, column_name) AS (
     ('support_messages', 'attachments'),
     ('support_tickets', 'tx_hash'),
     ('kyc_submissions', 'address'), ('kyc_submissions', 'country'),
-    ('withdrawal_requests', 'note'), ('withdrawal_requests', 'processed_at')
+    ('withdrawal_requests', 'note'), ('withdrawal_requests', 'processed_at'),
+    ('withdrawal_requests', 'fee_amount'), ('withdrawal_requests', 'second_approver'),
+    ('presale_rounds', 'reserved'), ('financial_controls', 'payouts_enabled')
 )
 SELECT
   e.table_name,
@@ -80,7 +89,22 @@ WITH expected_indexes(index_name) AS (
     ('idx_profiles_email_lower'), ('idx_email_otps_dest_type_created'),
     ('idx_ledger_entries_idempotency'), ('idx_ledger_entries_user_created'),
     ('idx_withdrawal_requests_unique_tx_hash'),
-    ('idx_wallets_one_primary_per_user')
+    ('idx_wallets_one_primary_per_user'),
+    ('idx_transactions_unique_tx_hash_lower'),
+    ('idx_staking_positions_unique_stake_tx_hash'),
+    ('idx_staking_positions_unique_unstake_tx_hash'),
+    ('idx_rewards_unique_claim_tx_hash'),
+    ('idx_kyc_submissions_reviewed_by'),
+    ('idx_withdrawal_requests_reviewed_by'),
+    ('idx_membership_history_user_effective'),
+    ('idx_payment_verifications_unique_tx_hash'),
+    ('idx_payment_verifications_user_status'),
+    ('idx_membership_upgrade_one_pending_per_user'),
+    ('idx_membership_upgrade_user_created'),
+    ('idx_donations_unique_tx_hash'),
+    ('idx_donations_user_created'),
+    ('idx_donations_status'),
+    ('idx_token_supply_snapshots_symbol_recorded')
 )
 SELECT
   e.index_name,
@@ -102,7 +126,14 @@ WITH expected_functions(function_name) AS (
     ('get_user_dashboard_stats'), ('get_user_rewards_summary'), ('get_staking_summary'),
     ('get_admin_dashboard_stats'),
     ('admin_report_users'), ('admin_report_transactions'),
-    ('admin_report_staking'), ('admin_report_referrals')
+    ('admin_report_staking'), ('admin_report_referrals'),
+    ('otp_claim_attempt'), ('otp_consume'),
+    ('sync_profile_sponsor'), ('ensure_wallet_user_profile'),
+    ('admin_kyc_review'), ('admin_update_staking_config'),
+    ('admin_upsert_presale_round'), ('ledger_credit_deposit'),
+    ('ledger_admin_adjustment'), ('ledger_reconcile_user'),
+    ('ledger_reconcile_summary'), ('get_user_financial_summary'),
+    ('admin_reconcile_token_supply')
 )
 SELECT
   e.function_name,
@@ -132,6 +163,7 @@ WHERE schemaname = 'public'
     (tablename = 'profiles' AND cmd IN ('UPDATE', 'INSERT', 'ALL'))
     OR (tablename = 'notifications' AND cmd IN ('INSERT', 'ALL'))
     OR (tablename = 'wallets' AND cmd IN ('INSERT', 'ALL'))
+    OR (tablename IN ('audit_logs', 'admin_audit_log', 'email_otps') AND cmd IN ('INSERT', 'UPDATE', 'DELETE', 'ALL'))
   )
 UNION ALL
 SELECT
@@ -147,6 +179,7 @@ WHERE table_schema = 'public'
     (table_name = 'profiles' AND privilege_type IN ('INSERT', 'UPDATE'))
     OR (table_name = 'notifications' AND privilege_type = 'INSERT')
     OR (table_name = 'wallets' AND privilege_type = 'INSERT')
+    OR (table_name IN ('audit_logs', 'admin_audit_log', 'email_otps', 'membership_history', 'payment_verifications', 'membership_upgrade_requests', 'donations', 'token_supply_snapshots', 'donation_beneficiaries', 'seven_level_definitions', 'seven_level_rule_reviews', 'team_hierarchy_nodes', 'reward_pools', 'reward_pool_transactions', 'financial_controls', 'used_tx_hashes', 'idempotency_records', 'financial_events', 'presale_settings', 'token_purchases', 'token_allocations', 'vesting_schedules', 'vesting_release_events', 'token_transfers', 'background_jobs', 'blockchain_events', 'reserve_snapshots', 'financial_reconciliation_runs') AND privilege_type IN ('INSERT', 'UPDATE', 'DELETE'))
   )
 ORDER BY tablename, source;
 

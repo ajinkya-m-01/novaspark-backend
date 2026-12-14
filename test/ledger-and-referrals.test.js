@@ -367,12 +367,18 @@ test('API: POST /api/admin/users/:id/ledger records adjustment and audit log', a
   });
   assert.equal(r.status, 201);
   assert.equal(r.body.balance.available, '500');
-  assert.ok(calls.some((c) => c.table === 'admin_audit_log'));
+  assert.ok(calls.some((c) => c.rpc === 'ledger_admin_adjustment'));
 });
 
 test('API: POST /api/admin/withdrawals/:id/mark-paid validates tx_hash and blocks duplicate/final status', async () => {
   isAdmin = true;
   const wid = randomUUID();
+  resolveQuery = (table, ops) => {
+    if (table === 'withdrawal_requests' && ops.some(([k, v]) => k === 'eq' && v[0] === 'id' && v[1] === wid)) {
+      return { data: { id: wid, user_id: randomUUID(), amount: '100', wallet_address: '0x' + '1'.repeat(40), status: 'approved' }, error: null };
+    }
+    return { data: null, error: null };
+  };
 
   // Invalid hash -> 400
   const bad = await api(`/api/admin/withdrawals/${wid}/mark-paid`, 'POST', { tx_hash: '0x123' });

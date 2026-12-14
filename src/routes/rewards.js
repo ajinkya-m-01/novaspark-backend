@@ -38,7 +38,7 @@ router.get("/", limiter, async (req, res) => {
   const userId = req.user.id;
 
   try {
-    const [listResult, summaryResult] = await Promise.all([
+    const [listResult, summaryResult, controlsResult] = await Promise.all([
       supabase
         .from("rewards")
         .select("*", { count: "exact" })
@@ -46,6 +46,12 @@ router.get("/", limiter, async (req, res) => {
         .order("created_at", { ascending: false })
         .range(offset, offset + limit - 1),
       supabase.rpc("get_user_rewards_summary", { p_user_id: userId }),
+      supabase
+        .from("financial_controls")
+        .select("rewards_paused, yield_distribution_enabled")
+        .eq("id", 1)
+        .maybeSingle()
+        .then((r) => (r.error ? { data: null } : r)),
     ]);
 
     if (listResult.error) {
@@ -60,6 +66,9 @@ router.get("/", limiter, async (req, res) => {
     const rewardList = listResult.data ?? [];
     const total = listResult.count ?? 0;
     const summaryData = summaryResult.data ?? {};
+    const pendingTotal = rewardList
+      .filter((r) => r.status === "pending")
+      .reduce((acc, r) => acc + units(r.amount ?? "0"), 0n);
 
     return res.json({
       ok: true,
@@ -67,13 +76,52 @@ router.get("/", limiter, async (req, res) => {
       pagination: { page, limit, total, totalPages: Math.ceil(total / limit) },
       summary: {
         totalEarned: decimal(units(summaryData.total_earned ?? "0"), 4),
+        pending: decimal(pendingTotal, 4),
         claimable: decimal(units(summaryData.claimable ?? "0"), 4),
         claimed: decimal(units(summaryData.claimed ?? "0"), 4),
+      },
+      controls: {
+        rewardsPaused: Boolean(controlsResult?.data?.rewards_paused),
+        yieldDistributionEnabled: false,
       },
     });
   } catch (err) {
     console.error("Rewards GET error:", err);
     return res.status(500).json({ error: "Failed to fetch rewards" });
+  }
+});
+
+// ─── POST /api/user/rewards/:id/claim ─────────────────────────────────────────
+router.post("/:id/claim", limiter, async (req, res) => {
+  const idCheck = z.string().uuid().safeParse(req.params.id);
+  if (!idCheck.success) {
+    return res.status(400).json({ error: "Invalid reward ID" });
+  }
+
+  try {
+    const { data: reward, error } = await supabase.rpc("claim_pool_reward", {
+      p_user_id: req.user.id,
+      p_reward_id: idCheck.data,
+    });
+
+    if (error) {
+      const msg = error.message ?? "";
+      if (error.code === "P0002" || /REWARD_NOT_FOUND/i.test(msg)) {
+        return res.status(404).json({ error: "Reward not found" });
+      }
+      if (/REWARDS_PAUSED/i.test(msg)) {
+        return res.status(503).json({ error: "Reward claims are temporarily paused by administrator" });
+      }
+      if (/REWARD_NOT_CLAIMABLE/i.test(msg)) {
+        return res.status(409).json({ error: "Reward is not in claimable state" });
+      }
+      return res.status(500).json({ error: "Failed to claim reward" });
+    }
+
+    return res.json({ ok: true, reward });
+  } catch (err) {
+    console.error("Reward claim error:", err);
+    return res.status(500).json({ error: "Failed to claim reward" });
   }
 });
 

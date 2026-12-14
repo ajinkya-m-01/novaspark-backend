@@ -238,6 +238,9 @@ test("GET /api/admin/dashboard reads sold and fails on RPC error", async () => {
     if (table === "profiles" && ops.some(([k, v]) => k === "eq" && v[0] === "id")) {
       return { data: { id: currentUser.id, is_admin: true, role: "admin", status: "active" }, error: null };
     }
+    if (table === "withdrawal_requests" && ops.some(([k, v]) => k === "eq" && v[0] === "id" && v[1] === wid)) {
+      return { data: { id: wid, user_id: userId, amount: "10", wallet_address: "0x" + "1".repeat(40), status: "approved" }, error: null };
+    }
     return { data: null, error: null };
   };
   resolveRpc = (fn) => {
@@ -264,6 +267,9 @@ test("withdrawal status flow: pending -> approved -> processed (mark-paid), reje
   resolveQuery = (table, ops) => {
     if (table === "profiles" && ops.some(([k, v]) => k === "eq" && v[0] === "id")) {
       return { data: { id: currentUser.id, is_admin: true, role: "admin", status: "active" }, error: null };
+    }
+    if (table === "withdrawal_requests" && ops.some(([k, v]) => k === "eq" && v[0] === "id" && v[1] === wid)) {
+      return { data: { id: wid, user_id: userId, amount: "10", wallet_address: "0x" + "1".repeat(40), status: "approved" }, error: null };
     }
     return { data: null, error: null };
   };

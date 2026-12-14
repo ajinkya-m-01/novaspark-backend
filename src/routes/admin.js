@@ -1,5 +1,5 @@
 import { Router } from "express";
-import { requireAuth, requireAdmin } from "../middleware/auth.js";
+import { requireAuth, requireStaff } from "../middleware/auth.js";
 import dashboardRouter from "./admin/dashboard.js";
 import usersRouter from "./admin/users.js";
 import kycRouter from "./admin/kyc.js";
@@ -10,9 +10,16 @@ import supportRouter from "./admin/support.js";
 import contentRouter from "./admin/content.js";
 import reportsRouter from "./admin/reports.js";
 import auditLogRouter from "./admin/audit-log.js";
+import adminMembershipRouter from "./admin/membership.js";
+import adminDonationsRouter from "./admin/donations.js";
+import adminRewardsRouter from "./admin/rewards.js";
+import adminReferralsRouter from "./admin/referrals.js";
+import adminPurchasesRouter from "./admin/purchases.js";
+import adminAllocationsRouter from "./admin/allocations.js";
+import adminPayoutsRouter from "./admin/payouts.js";
 
 const router = Router();
-router.use(requireAuth, requireAdmin);
+router.use(requireAuth, requireStaff);
 
 router.use("/dashboard", dashboardRouter);
 router.use("/users", usersRouter);
@@ -24,5 +31,12 @@ router.use("/support", supportRouter);
 router.use("/content", contentRouter);
 router.use("/reports", reportsRouter);
 router.use("/audit-log", auditLogRouter);
+router.use("/membership", adminMembershipRouter);
+router.use("/donations", adminDonationsRouter);
+router.use("/rewards", adminRewardsRouter);
+router.use("/referrals", adminReferralsRouter);
+router.use("/purchases", adminPurchasesRouter);
+router.use("/allocations", adminAllocationsRouter);
+router.use("/payouts", adminPayoutsRouter);
 
 export default router;

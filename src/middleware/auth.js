@@ -1,23 +1,103 @@
+import crypto from "crypto";
 import { supabase } from "../supabase.js";
+import { config } from "../config.js";
+
+const MUTATING_METHODS = new Set(["POST", "PUT", "PATCH", "DELETE"]);
+
+export function parseCookies(cookieHeader) {
+  const out = {};
+  if (typeof cookieHeader !== "string" || !cookieHeader) return out;
+  for (const part of cookieHeader.split(";")) {
+    const idx = part.indexOf("=");
+    if (idx <= 0) continue;
+    const key = part.slice(0, idx).trim();
+    const val = part.slice(idx + 1).trim();
+    if (key) {
+      try {
+        out[key] = decodeURIComponent(val);
+      } catch {
+        out[key] = val;
+      }
+    }
+  }
+  return out;
+}
+
+function safeEqual(a, b) {
+  if (typeof a !== "string" || typeof b !== "string" || !a || !b) return false;
+  const bufA = Buffer.from(a);
+  const bufB = Buffer.from(b);
+  if (bufA.length !== bufB.length) return false;
+  return crypto.timingSafeEqual(bufA, bufB);
+}
+
+export function setSessionCookies(res, accessToken, maxAgeSec = 3600) {
+  if (!accessToken || typeof res?.cookie !== "function") return;
+  const isProd = config.NODE_ENV === "production";
+  const csrfToken = crypto.randomBytes(24).toString("base64url");
+  res.cookie("nsp_session", accessToken, {
+    httpOnly: true,
+    secure: isProd,
+    sameSite: "lax",
+    path: "/",
+    maxAge: maxAgeSec * 1000,
+  });
+  res.cookie("nsp_csrf", csrfToken, {
+    httpOnly: false,
+    secure: isProd,
+    sameSite: "lax",
+    path: "/",
+    maxAge: maxAgeSec * 1000,
+  });
+}
+
+export function clearSessionCookies(res) {
+  if (typeof res?.clearCookie !== "function") return;
+  const isProd = config.NODE_ENV === "production";
+  res.clearCookie("nsp_session", { httpOnly: true, secure: isProd, sameSite: "lax", path: "/" });
+  res.clearCookie("nsp_csrf", { httpOnly: false, secure: isProd, sameSite: "lax", path: "/" });
+}
+
+function extractAuthToken(req) {
+  const authHeader = req.headers.authorization;
+  if (authHeader && authHeader.startsWith("Bearer ")) {
+    return { token: authHeader.split(" ")[1], viaCookie: false };
+  }
+  const cookies = parseCookies(req.headers.cookie);
+  if (cookies.nsp_session) {
+    return { token: cookies.nsp_session, viaCookie: true, csrfCookie: cookies.nsp_csrf };
+  }
+  return { token: null, viaCookie: false };
+}
 
 export async function requireAuth(req, res, next) {
-  const authHeader = req.headers.authorization;
-  if (!authHeader || !authHeader.startsWith("Bearer ")) {
+  const { token, viaCookie, csrfCookie } = extractAuthToken(req);
+  if (!token) {
     return res.status(401).json({ error: "Authentication required" });
   }
 
-  const token = authHeader.split(" ")[1];
+  if (viaCookie && MUTATING_METHODS.has(req.method.toUpperCase())) {
+    const csrfHeader = req.headers["x-csrf-token"];
+    if (!safeEqual(csrfHeader, csrfCookie)) {
+      return res.status(403).json({ error: "Invalid CSRF token" });
+    }
+  }
   try {
     const { data, error } = await supabase.auth.getUser(token);
     if (error || !data?.user) {
       return res.status(401).json({ error: "Invalid or expired session" });
     }
 
-    const { data: profile } = await supabase
+    const { data: profile, error: profileError } = await supabase
       .from("profiles")
       .select("status, is_admin, role, unique_user_id, country_iso2")
       .eq("id", data.user.id)
       .maybeSingle();
+
+    if (profileError) {
+      console.error("Auth middleware profile error:", profileError.message);
+      return res.status(500).json({ error: "Failed to verify account status" });
+    }
 
     if (profile && profile.status !== "active") {
       return res.status(403).json({
@@ -52,13 +132,22 @@ export async function requireAdmin(req, res, next) {
   next();
 }
 
+export async function requireStaff(req, res, next) {
+  if (!req.user) {
+    return res.status(401).json({ error: "Authentication required" });
+  }
+  if (!req.user.is_admin && req.user.role !== "admin" && req.user.role !== "moderator") {
+    return res.status(403).json({ error: "Admin or moderator access required" });
+  }
+  next();
+}
+
 export async function optionalAuth(req, res, next) {
-  const authHeader = req.headers.authorization;
-  if (!authHeader || !authHeader.startsWith("Bearer ")) {
+  const { token } = extractAuthToken(req);
+  if (!token) {
     return next();
   }
 
-  const token = authHeader.split(" ")[1];
   try {
     const { data } = await supabase.auth.getUser(token);
     if (data?.user) {

@@ -15,10 +15,25 @@ const envSchema = z.object({
   SUPABASE_STORAGE_BUCKET_SUPPORT: z.string().default("support-attachments"),
   NODE_ENV: z.string().default("production"),
   TRUST_PROXY: z.string().default(""),
+  // EVM chain id used for wallet sign-in & contract verification (97 = BSC testnet, 56 = BSC mainnet)
   CHAIN_ID: z.coerce.number().int().positive().default(97),
+  RPC_URL: z.string().default(""),
+  TOKEN_CONTRACT_ADDRESS: z.string().regex(/^0x[0-9a-fA-F]{40}$/).or(z.literal("")).default(""),
+  LOCK_CONTRACT_ADDRESS: z.string().regex(/^0x[0-9a-fA-F]{40}$/).or(z.literal("")).default(""),
+  PAYMENT_TOKEN_ADDRESS: z.string().regex(/^0x[0-9a-fA-F]{40}$/).or(z.literal("")).default(""),
+  TREASURY_WALLET_ADDRESS: z.string().regex(/^0x[0-9a-fA-F]{40}$/).or(z.literal("")).default(""),
+  CONFIRMATIONS_REQUIRED: z.coerce.number().int().min(1).max(100).default(5),
+  REDIS_URL: z.string().default(""),
+  COOKIE_AUTH_ENABLED: z.enum(["true", "false"]).default("true").transform((v) => v === "true"),
   BRAND_NAME: z.string().default("Platform"),
   WITHDRAWAL_MIN_AMOUNT: z.string().regex(/^\d+(\.\d+)?$/).default("0.01"),
   WITHDRAWAL_MAX_AMOUNT: z.string().regex(/^\d+(\.\d+)?$/).default("1000000"),
+  // Payout worker: signing stays disabled until secure custody is configured and approved.
+  PAYOUT_SIGNER: z.enum(["disabled", "simulated"]).default("disabled"),
+  ENABLE_WORKERS: z.enum(["true", "false"]).default("false").transform((v) => v === "true"),
+  SIMULATED_PAYMENTS: z.enum(["true", "false"]).default("false").transform((v) => v === "true"),
+  RESERVE_MAX_AGE_SECONDS: z.coerce.number().int().min(60).max(86400).default(900),
+  EXPLORER_BASE_URL: z.string().default("https://testnet.bscscan.com"),
   ENABLE_CLEANUP_JOB: z.enum(["true", "false"]).default("false").transform((v) => v === "true"),
 });
 
