@@ -1,6 +1,8 @@
 import { Router } from "express";
 import { z } from "zod";
 import { supabase } from "../../supabase.js";
+import { SEVEN_LEVEL_PLAN, SEVEN_LEVEL_PLAN_CONSTANTS } from "../../lib/seven-level-plan.js";
+import { summarizeCompensation } from "../../lib/seven-level-flags.js";
 import {
   MAX_LIMIT,
   adminLimiter,
@@ -98,18 +100,59 @@ router.patch(
 
 router.get("/seven-level-rules", requirePermission("membership:read"), async (_req, res) => {
   try {
-    const [{ data: definitions, error: defErr }, { data: reviews, error: revErr }] = await Promise.all([
+    const [
+      { data: definitions, error: defErr },
+      { data: reviews, error: revErr },
+      { data: coinSupply },
+    ] = await Promise.all([
       supabase.from("seven_level_definitions").select("*").order("level", { ascending: true }),
       supabase.from("seven_level_rule_reviews").select("*").order("created_at", { ascending: true }),
+      supabase.from("seven_level_coin_supply").select("*").eq("id", 1).maybeSingle().then((r) => (r.error ? { data: null } : r)),
     ]);
     if (defErr || revErr) {
+      const errMsg = defErr?.message ?? revErr?.message ?? "";
+      const errCode = defErr?.code ?? revErr?.code ?? "";
+      if (errCode === "42P01" || errCode === "PGRST205" || /does not exist|schema cache/i.test(errMsg)) {
+        return res.json({
+          ok: true,
+          compensationEnabled: false,
+          migrationRequired: true,
+          definitions: SEVEN_LEVEL_PLAN.map((l) => ({
+            level: l.level,
+            name: l.name,
+            max_members: l.people,
+            proposed_fee_usd: l.feeEach,
+            collected_usd: l.collected,
+            upgrade_usd: l.upgrade,
+            donation_usd: l.donation,
+            income_usd: l.income,
+            coin_reward: l.coin,
+            coin_lock: l.coinLock,
+            cash_income_usd: l.cashIncome,
+            lock_percent: l.lockPercent,
+            compensation_enabled: false,
+            review_status: "unavailable",
+          })),
+          reviews: [],
+          coinSupply: {
+            id: 1,
+            blockchain: SEVEN_LEVEL_PLAN_CONSTANTS.BLOCKCHAIN,
+            total_supply: SEVEN_LEVEL_PLAN_CONSTANTS.TOTAL_COIN_SUPPLY,
+            allocated_coins: 0,
+            locked_coins_principal: 0,
+            locked_coins_growth: 0,
+            daily_growth_rate: SEVEN_LEVEL_PLAN_CONSTANTS.DAILY_GROWTH_RATE,
+          },
+        });
+      }
       return res.status(500).json({ error: "Failed to load seven-level business rule reviews" });
     }
     return res.json({
       ok: true,
-      compensationEnabled: false,
+      compensationEnabled: summarizeCompensation(definitions ?? []).anyEnabled,
       definitions: definitions ?? [],
       reviews: reviews ?? [],
+      coinSupply: coinSupply ?? null,
     });
   } catch (err) {
     console.error("Admin seven-level rules error:", err);
@@ -162,6 +205,97 @@ router.patch(
       return res.json({ ok: true, review: updated });
     } catch (err) {
       console.error("Admin seven-level rule update error:", err);
+      return res.status(500).json({ error: "Server error" });
+    }
+  }
+);
+
+const levelDefUpdateSchema = z
+  .object({
+    proposed_fee_usd: z.coerce.number().min(0).optional(),
+    collected_usd: z.coerce.number().min(0).optional(),
+    upgrade_usd: z.coerce.number().min(0).optional(),
+    donation_usd: z.coerce.number().min(0).optional(),
+    income_usd: z.coerce.number().min(0).optional(),
+    coin_reward: z.coerce.number().min(0).optional(),
+    coin_lock: z.coerce.number().min(0).optional(),
+    cash_income_usd: z.coerce.number().min(0).optional(),
+    lock_percent: z.coerce.number().min(0).max(100).optional(),
+    compensation_enabled: z.boolean().optional(),
+    notes: z.string().trim().max(500).optional(),
+  })
+  .strict();
+
+router.patch(
+  "/seven-level-definitions/:level",
+  requirePermission("membership:review"),
+  async (req, res) => {
+    const level = Number(req.params.level);
+    if (!Number.isInteger(level) || level < 1 || level > 7) {
+      return res.status(400).json({ error: "Level must be an integer between 1 and 7" });
+    }
+    const parsed = levelDefUpdateSchema.safeParse(req.body);
+    if (!parsed.success) {
+      return res.status(400).json({ error: "Invalid level definition payload", fields: parseFieldErrors(parsed.error) });
+    }
+
+    try {
+      const { data: updated, error } = await supabase
+        .from("seven_level_definitions")
+        .update(parsed.data)
+        .eq("level", level)
+        .select("*")
+        .maybeSingle();
+
+      if (error) return res.status(500).json({ error: "Failed to update level definition" });
+      if (!updated) return res.status(404).json({ error: "Level definition not found" });
+
+      await recordAdminAudit(req.user.id, "seven_level_definition_update", {
+        metadata: { level, ...parsed.data },
+      });
+
+      return res.json({ ok: true, definition: updated });
+    } catch (err) {
+      console.error("Admin seven-level definition update error:", err);
+      return res.status(500).json({ error: "Server error" });
+    }
+  }
+);
+
+const supplyUpdateSchema = z
+  .object({
+    total_supply: z.coerce.number().positive().optional(),
+    daily_growth_rate: z.coerce.number().min(0).max(0.5).optional(),
+    blockchain: z.string().trim().min(2).max(64).optional(),
+  })
+  .strict();
+
+router.patch(
+  "/seven-level-supply",
+  requirePermission("membership:review"),
+  async (req, res) => {
+    const parsed = supplyUpdateSchema.safeParse(req.body);
+    if (!parsed.success) {
+      return res.status(400).json({ error: "Invalid coin supply payload", fields: parseFieldErrors(parsed.error) });
+    }
+
+    try {
+      const { data: updated, error } = await supabase
+        .from("seven_level_coin_supply")
+        .update({ ...parsed.data, updated_at: new Date().toISOString() })
+        .eq("id", 1)
+        .select("*")
+        .maybeSingle();
+
+      if (error) return res.status(500).json({ error: "Failed to update coin supply config" });
+
+      await recordAdminAudit(req.user.id, "seven_level_supply_update", {
+        metadata: parsed.data,
+      });
+
+      return res.json({ ok: true, coinSupply: updated });
+    } catch (err) {
+      console.error("Admin seven-level supply update error:", err);
       return res.status(500).json({ error: "Server error" });
     }
   }

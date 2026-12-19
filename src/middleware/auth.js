@@ -31,21 +31,30 @@ function safeEqual(a, b) {
   return crypto.timingSafeEqual(bufA, bufB);
 }
 
+/** SameSite=None is only valid together with Secure, so it forces Secure on. */
+function cookieFlags() {
+  const sameSite = config.COOKIE_SAMESITE;
+  const secure = config.NODE_ENV === "production" || sameSite === "none";
+  return { sameSite, secure };
+}
+
 export function setSessionCookies(res, accessToken, maxAgeSec = 3600) {
   if (!accessToken || typeof res?.cookie !== "function") return;
-  const isProd = config.NODE_ENV === "production";
+  const { sameSite, secure } = cookieFlags();
   const csrfToken = crypto.randomBytes(24).toString("base64url");
+  // Cross-site frontends cannot read the csrf cookie, so the token is also returned as a header.
+  res.setHeader("X-CSRF-Token", csrfToken);
   res.cookie("nsp_session", accessToken, {
     httpOnly: true,
-    secure: isProd,
-    sameSite: "lax",
+    secure,
+    sameSite,
     path: "/",
     maxAge: maxAgeSec * 1000,
   });
   res.cookie("nsp_csrf", csrfToken, {
     httpOnly: false,
-    secure: isProd,
-    sameSite: "lax",
+    secure,
+    sameSite,
     path: "/",
     maxAge: maxAgeSec * 1000,
   });
@@ -53,9 +62,9 @@ export function setSessionCookies(res, accessToken, maxAgeSec = 3600) {
 
 export function clearSessionCookies(res) {
   if (typeof res?.clearCookie !== "function") return;
-  const isProd = config.NODE_ENV === "production";
-  res.clearCookie("nsp_session", { httpOnly: true, secure: isProd, sameSite: "lax", path: "/" });
-  res.clearCookie("nsp_csrf", { httpOnly: false, secure: isProd, sameSite: "lax", path: "/" });
+  const { sameSite, secure } = cookieFlags();
+  res.clearCookie("nsp_session", { httpOnly: true, secure, sameSite, path: "/" });
+  res.clearCookie("nsp_csrf", { httpOnly: false, secure, sameSite, path: "/" });
 }
 
 function extractAuthToken(req) {
@@ -74,6 +83,10 @@ export async function requireAuth(req, res, next) {
   const { token, viaCookie, csrfCookie } = extractAuthToken(req);
   if (!token) {
     return res.status(401).json({ error: "Authentication required" });
+  }
+
+  if (viaCookie && csrfCookie && typeof res.setHeader === "function") {
+    res.setHeader("X-CSRF-Token", csrfCookie);
   }
 
   if (viaCookie && MUTATING_METHODS.has(req.method.toUpperCase())) {

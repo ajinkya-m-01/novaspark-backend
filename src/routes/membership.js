@@ -5,6 +5,15 @@ import { config } from '../config.js';
 import { route, validate, checked, empty, idParams, userLimiter } from '../lib/user-panel.js';
 import { sum, units, decimal } from '../lib/amounts.js';
 import { isTokenConfigured, isTreasuryConfigured, isTxHashAlreadyUsed, verifyTokenTransfer } from '../lib/blockchain.js';
+import {
+  PLAN_TOTALS,
+  SEVEN_LEVEL_PLAN,
+  SEVEN_LEVEL_PLAN_CONSTANTS,
+  projectLockedCoinGrowth,
+  simulateFullMemberJourney,
+} from '../lib/seven-level-plan.js';
+import { joinSevenLevelPlan } from '../lib/seven-level-service.js';
+import { summarizeCompensation } from '../lib/seven-level-flags.js';
 
 const router = Router();
 router.use(userLimiter(60, 60_000));
@@ -103,11 +112,17 @@ router.get('/requests', route(async (req, res) => {
 
 router.get('/seven-level-status', route(async (req, res) => {
   validate(empty, req.query);
-  const [{ currentTier, stakedBalance, nextTier }, { data: definitions }, { count: teamCount }] = await Promise.all([
+  const [
+    { currentTier, stakedBalance, nextTier },
+    { data: definitions },
+    { count: teamCount },
+    { data: memberState },
+    { data: coinSupply },
+  ] = await Promise.all([
     computeMembershipState(req.user.id),
     supabase
       .from('seven_level_definitions')
-      .select('level, name, max_members, compensation_enabled, review_status')
+      .select('level, name, max_members, proposed_fee_usd, collected_usd, upgrade_usd, donation_usd, income_usd, coin_reward, coin_lock, cash_income_usd, lock_percent, compensation_enabled, review_status')
       .order('level', { ascending: true })
       .then((r) => (r.error ? { data: [] } : r)),
     supabase
@@ -115,7 +130,22 @@ router.get('/seven-level-status', route(async (req, res) => {
       .select('id', { count: 'exact', head: true })
       .eq('root_user_id', req.user.id)
       .then((r) => (r.error ? { count: 0 } : r)),
+    supabase
+      .from('seven_level_members')
+      .select('*')
+      .eq('user_id', req.user.id)
+      .maybeSingle()
+      .then((r) => (r.error ? { data: null } : r)),
+    supabase
+      .from('seven_level_coin_supply')
+      .select('*')
+      .eq('id', 1)
+      .maybeSingle()
+      .then((r) => (r.error ? { data: null } : r)),
   ]);
+
+  const lockedCurrent = Number(memberState?.total_locked_coin_current ?? 0);
+  const compensation = summarizeCompensation(definitions ?? []);
 
   res.json({
     ok: true,
@@ -126,14 +156,96 @@ router.get('/seven-level-status', route(async (req, res) => {
     },
     sevenLevelTracking: {
       enabled: true,
-      financialCompensationEnabled: false,
-      automaticUpgradeEnabled: false,
-      reviewStatus: 'blocked_pending_legal_and_math_review',
+      financialCompensationEnabled: compensation.anyEnabled,
+      automaticUpgradeEnabled: compensation.anyEnabled,
+      autoMoveAfterLevel: SEVEN_LEVEL_PLAN_CONSTANTS.AUTO_MOVE_AFTER_LEVEL,
+      reviewStatus: compensation.reviewStatus,
       totalTeamMembers: teamCount ?? 0,
-      maxTeamMembers: 254,
-      levels: definitions ?? [],
+      maxTeamMembers: SEVEN_LEVEL_PLAN_CONSTANTS.TOTAL_SPOTS,
+      blockchain: SEVEN_LEVEL_PLAN_CONSTANTS.BLOCKCHAIN,
+      dailyGrowthRate: SEVEN_LEVEL_PLAN_CONSTANTS.DAILY_GROWTH_RATE,
+      totalCoinSupply: SEVEN_LEVEL_PLAN_CONSTANTS.TOTAL_COIN_SUPPLY,
+      coinSupply: coinSupply ?? null,
+      member: memberState ?? null,
+      lockedCoinProjections: projectLockedCoinGrowth(lockedCurrent > 0 ? lockedCurrent : 1000),
+      levels: definitions?.length ? definitions : SEVEN_LEVEL_PLAN,
+      totals: PLAN_TOTALS,
     },
   });
+}));
+
+router.get('/seven-level/plan', route(async (req, res) => {
+  validate(empty, req.query);
+  res.json({
+    ok: true,
+    constants: SEVEN_LEVEL_PLAN_CONSTANTS,
+    levels: SEVEN_LEVEL_PLAN,
+    totals: PLAN_TOTALS,
+    journey: simulateFullMemberJourney(),
+    growthExample1000: projectLockedCoinGrowth(1000),
+  });
+}));
+
+const joinSevenLevelSchema = z.object({
+  sponsorCode: z.string().trim().max(32).optional(),
+  walletAddress: z.string().regex(/^0x[0-9a-fA-F]{40}$/, 'Invalid BNB Chain wallet address').optional(),
+  growthMode: z.enum(['simple', 'compounded']).optional(),
+}).strict();
+
+router.post('/seven-level/join', route(async (req, res) => {
+  if (!config.SEVEN_LEVEL_JOIN_ENABLED) {
+    return res.status(503).json({ error: 'Joining the 7-level plan is disabled until payment verification is approved' });
+  }
+  const { sponsorCode, walletAddress, growthMode } = validate(joinSevenLevelSchema, req.body ?? {});
+
+  let sponsorId = null;
+  if (sponsorCode) {
+    const { data: sp } = checked(
+      await supabase
+        .from('profiles')
+        .select('id')
+        .ilike('referral_code', sponsorCode.toUpperCase())
+        .maybeSingle()
+    );
+    if (!sp) {
+      return res.status(400).json({ error: 'Invalid sponsor referral code' });
+    }
+    sponsorId = sp.id;
+  }
+
+  const result = await joinSevenLevelPlan({
+    supabase,
+    userId: req.user.id,
+    sponsorId,
+    walletAddress: walletAddress ?? null,
+    growthMode: growthMode ?? 'compounded',
+  });
+
+  return res.status(result.alreadyJoined ? 200 : 201).json({
+    ok: true,
+    alreadyJoined: result.alreadyJoined,
+    member: result.member,
+  });
+}));
+
+const growthModeSchema = z.object({
+  growthMode: z.enum(['simple', 'compounded']),
+}).strict();
+
+router.patch('/seven-level/growth-mode', route(async (req, res) => {
+  const { growthMode } = validate(growthModeSchema, req.body);
+  const { data: updated } = checked(
+    await supabase
+      .from('seven_level_members')
+      .update({ growth_mode: growthMode, updated_at: new Date().toISOString() })
+      .eq('user_id', req.user.id)
+      .select('*')
+      .maybeSingle()
+  );
+  if (!updated) {
+    return res.status(404).json({ error: 'You have not joined the 7-level plan yet' });
+  }
+  return res.json({ ok: true, member: updated });
 }));
 
 const upgradeSchema = z.object({

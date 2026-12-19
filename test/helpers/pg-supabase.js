@@ -40,7 +40,7 @@ export function makeSupabase(pg) {
   async function rpc(fn, args = {}) {
     try {
       const keys = Object.keys(args);
-      const params = keys.map((k) => { const v = args[k]; return v !== null && typeof v === "object" && !Array.isArray(v) ? JSON.stringify(v) : v; });
+      const params = keys.map((k) => { const v = args[k]; const objArray = Array.isArray(v) && v.some((x) => x !== null && typeof x === "object"); return v !== null && typeof v === "object" && (!Array.isArray(v) || objArray) ? JSON.stringify(v) : v; });
       const sql = `SELECT * FROM public.${ident(fn)}(${keys.map((k, i) => `${ident(k)} => $${i + 1}`).join(", ")})`;
       const meta = await rpcMeta(pg, fn);
       const r = await pg.query(sql, params);

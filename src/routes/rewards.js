@@ -3,6 +3,7 @@ import rateLimit from "express-rate-limit";
 import { z } from "zod";
 import { supabase } from "../supabase.js";
 import { decimal, units } from "../lib/amounts.js";
+import { notifyUser } from "../lib/notify.js";
 
 const router = Router();
 
@@ -118,6 +119,13 @@ router.post("/:id/claim", limiter, async (req, res) => {
       return res.status(500).json({ error: "Failed to claim reward" });
     }
 
+    await notifyUser(supabase, {
+      userId: req.user.id,
+      title: "Reward claimed",
+      message: `Your reward of ${reward?.amount ?? ""} ${reward?.symbol ?? ""} was claimed and added to your available balance.`.replace(/\s+/g, " ").trim(),
+      type: "reward",
+      link: "/rewards",
+    });
     return res.json({ ok: true, reward });
   } catch (err) {
     console.error("Reward claim error:", err);

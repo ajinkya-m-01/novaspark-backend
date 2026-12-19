@@ -6,9 +6,10 @@ import { verifyMessage } from "viem";
 import { z } from "zod";
 import { isValidPhoneNumber } from "libphonenumber-js";
 import { supabase, createAuthClient } from "../supabase.js";
-import { requireAuth, optionalAuth, setSessionCookies, clearSessionCookies } from "../middleware/auth.js";
+import { requireAuth, optionalAuth, setSessionCookies, clearSessionCookies, parseCookies } from "../middleware/auth.js";
 import {
   authLimiter,
+  sessionCheckLimiter,
   loginIpLimiter,
   loginAccountLimiter,
   registerLimiter,
@@ -66,6 +67,31 @@ const resend = new Resend(config.RESEND_API_KEY);
 // Indirection points so tests can run without Resend / a live Supabase auth client.
 export const otpMailer = { send: (message) => resend.emails.send(message) };
 export const authDeps = { createAuthClient };
+
+/**
+ * Revokes every session of the caller (global sign-out) using the token of the current
+ * request. Used after a password reset/change so old sessions cannot be reused.
+ * Never throws: a revoke failure is logged and the password change still succeeds.
+ */
+async function revokeAllSessions(req) {
+  try {
+    const header = req.headers.authorization;
+    const token = header?.startsWith("Bearer ")
+      ? header.split(" ")[1]
+      : parseCookies(req.headers.cookie).nsp_session;
+    if (!token) return false;
+    const { error } = await supabase.auth.admin.signOut(token, "global");
+    if (error) {
+      console.warn("session revoke warning:", error.message);
+      return false;
+    }
+    return true;
+  } catch (e) {
+    console.warn("session revoke warning:", e?.message);
+    return false;
+  }
+}
+
 
 const OTP_COOLDOWN_MS = 60_000;
 const OTP_MAX_ATTEMPTS = 5;
@@ -510,7 +536,7 @@ router.post("/login", loginIpLimiter, loginAccountLimiter, async (req, res) => {
 });
 
 // ─── GET /api/auth/me ─────────────────────────────────────────────────────────
-router.get("/me", requireAuth, async (req, res) => {
+router.get("/me", sessionCheckLimiter, requireAuth, async (req, res) => {
   try {
     const { data: profile } = await supabase
       .from("profiles")
@@ -993,7 +1019,9 @@ router.post("/reset-password", requireAuth, async (req, res) => {
       return res.status(400).json({ error: "Failed to update password" });
     }
     await recordAuditLog(req.user.id, "auth.reset_password", {}, req.ip);
-    return res.json({ ok: true, message: "Password updated successfully" });
+    const sessionsRevoked = await revokeAllSessions(req);
+    clearSessionCookies(res);
+    return res.json({ ok: true, sessionsRevoked, message: "Password updated successfully. Please sign in again." });
   } catch (err) {
     console.error("Error in /reset-password:", err);
     return res.status(500).json({ error: "Failed to update password" });
@@ -1029,7 +1057,9 @@ router.post("/change-password", requireAuth, async (req, res) => {
       return res.status(400).json({ error: "Failed to update password" });
     }
     await recordAuditLog(req.user.id, "auth.change_password", {}, req.ip);
-    return res.json({ ok: true, message: "Password updated successfully" });
+    const sessionsRevoked = await revokeAllSessions(req);
+    clearSessionCookies(res);
+    return res.json({ ok: true, sessionsRevoked, message: "Password updated successfully. Please sign in again." });
   } catch (err) {
     console.error("Error in /change-password:", err);
     return res.status(500).json({ error: "Failed to update password" });
@@ -1073,7 +1103,7 @@ router.post("/reauthenticate", requireAuth, async (req, res) => {
 // ─── POST /api/auth/logout-all ────────────────────────────────────────────────
 router.post("/logout-all", requireAuth, async (req, res) => {
   try {
-    await supabase.auth.admin.signOut(req.user.id, "global");
+    await revokeAllSessions(req);
     await recordAuditLog(req.user.id, "auth.logout_all", {}, req.ip);
   } catch (e) {
     console.warn("logout-all warning:", e?.message);

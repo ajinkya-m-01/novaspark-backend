@@ -2,6 +2,9 @@ import { Router } from "express";
 import { z } from "zod";
 import { supabase } from "../../supabase.js";
 import { MAX_LIMIT, adminLimiter, parseFieldErrors, recordAdminAudit, requirePermission, validateUuidParam } from "./_helpers.js";
+import { accrueDailyLockedCoinGrowth, distributeLevelPaymentDetailed } from "../../lib/seven-level-service.js";
+import { loadCompensationState } from "../../lib/seven-level-flags.js";
+import { config } from "../../config.js";
 
 const router = Router();
 router.use(adminLimiter(60));
@@ -84,13 +87,22 @@ router.get("/hierarchy", requirePermission("users:read"), async (req, res) => {
 
     const { data, count, error } = await query;
     if (error) {
+      if (error.code === "42P01" || error.code === "PGRST205" || /does not exist|schema cache/i.test(error.message ?? "")) {
+        return res.json({
+          ok: true,
+          nodes: [],
+          financialEntitlementsEnabled: false,
+          migrationRequired: true,
+          pagination: { page, limit, total: 0, totalPages: 0 },
+        });
+      }
       return res.status(500).json({ error: "Failed to fetch team hierarchy" });
     }
     const total = count ?? 0;
     return res.json({
       ok: true,
       nodes: data ?? [],
-      financialEntitlementsEnabled: false,
+      financialEntitlementsEnabled: (await loadCompensationState(supabase)).anyEnabled,
       pagination: { page, limit, total, totalPages: Math.ceil(total / limit) },
     });
   } catch (err) {
@@ -103,6 +115,7 @@ const placeNodeSchema = z.object({
   rootUserId: z.string().uuid(),
   memberUserId: z.string().uuid(),
   parentUserId: z.string().uuid().optional(),
+  triggerDistribution: z.boolean().optional(),
 }).strict();
 
 router.post("/hierarchy/place", requirePermission("users:write"), async (req, res) => {
@@ -111,6 +124,15 @@ router.post("/hierarchy/place", requirePermission("users:write"), async (req, re
     return res.status(400).json({ error: "Invalid placement payload", fields: parseFieldErrors(parsed.error) });
   }
   const { rootUserId, memberUserId, parentUserId } = parsed.data;
+
+  // Placement alone is non-financial. Asking for a distribution is refused up front (before anything
+  // is placed) while the 7-level feature is switched off, so the request is never half-applied.
+  if (parsed.data.triggerDistribution && !config.SEVEN_LEVEL_JOIN_ENABLED) {
+    return res.status(409).json({
+      error: "7-level income distribution is disabled. Place the member without triggerDistribution.",
+      code: "DISTRIBUTION_DISABLED",
+    });
+  }
 
   try {
     const { data: node, error } = await supabase.rpc("place_team_hierarchy_node", {
@@ -132,15 +154,62 @@ router.post("/hierarchy/place", requirePermission("users:write"), async (req, re
       return res.status(500).json({ error: "Failed to place team member" });
     }
 
+    let distribution = null;
+    let distributionSkipped = null;
+    if (parsed.data.triggerDistribution && node?.level === 1) {
+      const result = await distributeLevelPaymentDetailed({
+        supabase,
+        beneficiaryUserId: rootUserId,
+        payerUserId: memberUserId,
+        level: 1,
+        isAutoUpgrade: false,
+      });
+      if (result?.distributed) {
+        distribution = { split: result.split, currentLevel: result.currentLevel, triggeredUpgrades: result.triggeredUpgrades };
+      } else {
+        distributionSkipped = result?.reason ?? "not_distributed";
+      }
+    }
+
     await recordAdminAudit(req.user.id, "team_hierarchy_place", {
       targetUserId: memberUserId,
-      metadata: { root_user_id: rootUserId, parent_user_id: parentUserId ?? rootUserId, level: node?.level },
+      metadata: {
+        root_user_id: rootUserId,
+        parent_user_id: parentUserId ?? rootUserId,
+        level: node?.level,
+        trigger_distribution: Boolean(parsed.data.triggerDistribution),
+        distribution_skipped: distributionSkipped,
+      },
     });
 
-    return res.status(201).json({ ok: true, node });
+    return res.status(201).json({ ok: true, node, distribution, distributionSkipped });
   } catch (err) {
     console.error("Admin hierarchy place error:", err);
     return res.status(500).json({ error: "Server error" });
+  }
+});
+
+const accrueGrowthSchema = z.object({
+  days: z.coerce.number().int().min(1).max(365).optional(),
+}).strict();
+
+router.post("/seven-level/accrue-growth", requirePermission("users:write"), async (req, res) => {
+  const parsed = accrueGrowthSchema.safeParse(req.body ?? {});
+  if (!parsed.success) {
+    return res.status(400).json({ error: "Invalid growth accrual payload", fields: parseFieldErrors(parsed.error) });
+  }
+  try {
+    const result = await accrueDailyLockedCoinGrowth({
+      supabase,
+      days: parsed.data.days ?? null,
+    });
+    await recordAdminAudit(req.user.id, "seven_level_accrue_growth", {
+      metadata: result,
+    });
+    return res.json({ ok: true, ...result });
+  } catch (err) {
+    console.error("Admin 7-level growth accrual error:", err);
+    return res.status(500).json({ error: "Failed to accrue locked coin growth" });
   }
 });
 

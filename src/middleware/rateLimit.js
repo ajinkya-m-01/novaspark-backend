@@ -9,13 +9,14 @@ if (config.NODE_ENV === "production" && !config.REDIS_URL) {
   );
 }
 
-function makeLimiter({ windowMs, limit, keyGenerator, message, skipInTest = false }) {
+function makeLimiter({ windowMs, limit, keyGenerator, message, skipInTest = false, skip }) {
   return rateLimit({
     windowMs,
     limit: skipInTest && isTestEnv ? 10000 : limit,
     standardHeaders: true,
     legacyHeaders: false,
     ...(keyGenerator ? { keyGenerator } : {}),
+    ...(skip ? { skip } : {}),
     handler: (_req, res) => {
       res.setHeader("Retry-After", String(Math.ceil(windowMs / 1000)));
       return res.status(429).json(message);
@@ -35,11 +36,25 @@ export const subscribeLimiter = makeLimiter({
   message: { error: "Too many requests. Try again in an hour." },
 });
 
+// True for the session check every page load makes (GET /api/auth/me). It is not an authentication
+// attempt, so it must not consume the shared auth budget that also guards login/registration.
+const isSessionCheck = (req) => req.method === "GET" && req.path === "/me";
+
 export const authLimiter = makeLimiter({
   windowMs: 15 * 60 * 1000,
   limit: 60,
   skipInTest: true,
+  skip: isSessionCheck,
   message: { error: "Too many authentication attempts. Please try again in 15 minutes." },
+});
+
+// Separate, per-minute budget for GET /api/auth/me. Normal navigation makes a handful of calls per minute;
+// this only stops a runaway client or scripted abuse. It cannot affect login, which has its own limiters.
+export const sessionCheckLimiter = makeLimiter({
+  windowMs: 60 * 1000,
+  limit: 120,
+  skipInTest: true,
+  message: { error: "Too many session checks. Please slow down." },
 });
 
 export const loginIpLimiter = makeLimiter({
@@ -136,7 +151,8 @@ export const rateLimitConfigSummary = {
   backend: config.REDIS_URL ? "redis" : "memory",
   redisConfigured: Boolean(config.REDIS_URL),
   limits: {
-    authGlobal: "60 / 15m per IP",
+    authGlobal: "60 / 15m per IP (excludes GET /me)",
+    sessionCheck: "120 / 1m per IP (GET /me)",
     loginIp: "20 / 15m per IP",
     loginAccount: "10 / 15m per email",
     register: "10 / 60m per IP",

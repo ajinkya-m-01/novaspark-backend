@@ -24,6 +24,8 @@ const envSchema = z.object({
   TREASURY_WALLET_ADDRESS: z.string().regex(/^0x[0-9a-fA-F]{40}$/).or(z.literal("")).default(""),
   CONFIRMATIONS_REQUIRED: z.coerce.number().int().min(1).max(100).default(5),
   REDIS_URL: z.string().default(""),
+  // "lax" for same-site deployments; "none" (forces Secure) when frontend and API are on different domains.
+  COOKIE_SAMESITE: z.enum(["lax", "strict", "none"]).default("lax"),
   COOKIE_AUTH_ENABLED: z.enum(["true", "false"]).default("true").transform((v) => v === "true"),
   BRAND_NAME: z.string().default("Platform"),
   WITHDRAWAL_MIN_AMOUNT: z.string().regex(/^\d+(\.\d+)?$/).default("0.01"),
@@ -34,6 +36,8 @@ const envSchema = z.object({
   SIMULATED_PAYMENTS: z.enum(["true", "false"]).default("false").transform((v) => v === "true"),
   RESERVE_MAX_AGE_SECONDS: z.coerce.number().int().min(60).max(86400).default(900),
   EXPLORER_BASE_URL: z.string().default("https://testnet.bscscan.com"),
+  // 7-level plan self-join stays closed until payment verification and legal review are approved.
+  SEVEN_LEVEL_JOIN_ENABLED: z.enum(["true", "false"]).default("false").transform((v) => v === "true"),
   ENABLE_CLEANUP_JOB: z.enum(["true", "false"]).default("false").transform((v) => v === "true"),
 });
 

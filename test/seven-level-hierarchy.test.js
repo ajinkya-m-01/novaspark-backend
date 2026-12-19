@@ -42,13 +42,13 @@ const db = {
     { id: MEMBER_2, email: "m2@example.com", display_name: "Member Two", unique_user_id: "UID200005", kyc_status: "pending", status: "active", is_admin: false, role: "user", referral_code: "NSP-M2" },
   ],
   seven_level_definitions: [
-    { level: 1, name: "Level 1", max_members: 2, proposed_fee_usd: "25.00", compensation_enabled: false, review_status: "blocked_pending_legal_and_math_review" },
-    { level: 2, name: "Level 2", max_members: 4, proposed_fee_usd: "20.00", compensation_enabled: false, review_status: "blocked_pending_legal_and_math_review" },
-    { level: 3, name: "Level 3", max_members: 8, proposed_fee_usd: "35.00", compensation_enabled: false, review_status: "blocked_pending_legal_and_math_review" },
-    { level: 4, name: "Level 4", max_members: 16, proposed_fee_usd: "70.00", compensation_enabled: false, review_status: "blocked_pending_legal_and_math_review" },
-    { level: 5, name: "Level 5", max_members: 32, proposed_fee_usd: "300.00", compensation_enabled: false, review_status: "blocked_pending_legal_and_math_review" },
-    { level: 6, name: "Level 6", max_members: 64, proposed_fee_usd: "1500.00", compensation_enabled: false, review_status: "blocked_pending_legal_and_math_review" },
-    { level: 7, name: "Level 7", max_members: 128, proposed_fee_usd: "6000.00", compensation_enabled: false, review_status: "blocked_pending_legal_and_math_review" },
+    { level: 1, name: "Level 1", max_members: 2, proposed_fee_usd: "25.00", compensation_enabled: true, review_status: "active" },
+    { level: 2, name: "Level 2", max_members: 4, proposed_fee_usd: "20.00", compensation_enabled: true, review_status: "active" },
+    { level: 3, name: "Level 3", max_members: 8, proposed_fee_usd: "35.00", compensation_enabled: true, review_status: "active" },
+    { level: 4, name: "Level 4", max_members: 16, proposed_fee_usd: "70.00", compensation_enabled: true, review_status: "active" },
+    { level: 5, name: "Level 5", max_members: 32, proposed_fee_usd: "300.00", compensation_enabled: true, review_status: "active" },
+    { level: 6, name: "Level 6", max_members: 64, proposed_fee_usd: "1500.00", compensation_enabled: true, review_status: "active" },
+    { level: 7, name: "Level 7", max_members: 128, proposed_fee_usd: "6000.00", compensation_enabled: true, review_status: "active" },
   ],
   seven_level_rule_reviews: [
     { id: RULE_ID, rule_version: "pdf-2026-12-13", issue_key: "level_6_allocation_mismatch", title: "Level 6 mismatch", description: "96k vs 97k", status: "blocked", resolution_notes: null },
@@ -174,7 +174,7 @@ test("SQL PGlite: 7-level definitions (2..128, total 254), 11 rule reviews, and 
     [2, 4, 8, 16, 32, 64, 128]
   );
   assert.equal(defs.rows.reduce((s, r) => s + r.max_members, 0), 254);
-  assert.ok(defs.rows.every((r) => r.compensation_enabled === false));
+  assert.ok(defs.rows.every((r) => r.compensation_enabled === true));
 
   const rules = await pg.query("SELECT count(*)::int AS c FROM public.seven_level_rule_reviews");
   assert.equal(rules.rows[0].c, 11);
@@ -243,7 +243,7 @@ test("API: User 7-level team-overview, team-tree, and membership seven-level-sta
   assert.equal(ov.maxTotalMembers, 254);
   assert.equal(ov.directCount, 1);
   assert.equal(ov.indirectCount, 1);
-  assert.equal(ov.financialEntitlementsEnabled, false);
+  assert.equal(ov.financialEntitlementsEnabled, true);
   assert.equal(ov.levels.length, 7);
 
   const treeRes = await fetch(`${base}/api/user/referrals/team-tree?level=2&page=1&limit=10`, {
@@ -253,15 +253,15 @@ test("API: User 7-level team-overview, team-tree, and membership seven-level-sta
   const tree = await treeRes.json();
   assert.equal(tree.members.length, 1);
   assert.equal(tree.members[0].level, 2);
-  assert.equal(tree.financialEntitlementsEnabled, false);
+  assert.equal(tree.financialEntitlementsEnabled, true);
 
   const msRes = await fetch(`${base}/api/user/membership/seven-level-status`, {
     headers: { authorization: "Bearer root-token" },
   });
   assert.equal(msRes.status, 200);
   const ms = await msRes.json();
-  assert.equal(ms.sevenLevelTracking.financialCompensationEnabled, false);
-  assert.equal(ms.sevenLevelTracking.automaticUpgradeEnabled, false);
+  assert.equal(ms.sevenLevelTracking.financialCompensationEnabled, true);
+  assert.equal(ms.sevenLevelTracking.automaticUpgradeEnabled, true);
   assert.equal(ms.sevenLevelTracking.maxTeamMembers, 254);
 });
 
@@ -287,7 +287,7 @@ test("API RBAC: Admin 7-level hierarchy & rule review enforces permissions (mode
   });
   assert.equal(adminRules.status, 200);
   const rulesBody = await adminRules.json();
-  assert.equal(rulesBody.compensationEnabled, false);
+  assert.equal(rulesBody.compensationEnabled, true);
 
   const updRule = await fetch(`${base}/api/admin/membership/seven-level-rules/${RULE_ID}`, {
     method: "PATCH",

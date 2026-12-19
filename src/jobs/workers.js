@@ -3,6 +3,7 @@ import { supabase as defaultClient } from "../supabase.js";
 import { config } from "../config.js";
 import { getSigner, runPayoutTick } from "../lib/payouts.js";
 import { isTreasuryConfigured, observeTreasuryReserve, findReorgedEvents } from "../lib/blockchain.js";
+import { accrueDailyLockedCoinGrowth } from "../lib/seven-level-service.js";
 
 /** Records an independently observed treasury balance (the only accepted reserve evidence). */
 export async function snapshotReserve({ supabase = defaultClient, observe = observeTreasuryReserve } = {}) {
@@ -42,6 +43,7 @@ export function startWorkers({ enabled = config.ENABLE_WORKERS, supabase = defau
         await supabase.rpc("expire_stale_purchases");
         await snapshotReserve({ supabase }).catch((e) => logger.warn?.("reserve snapshot:", e.message));
         await reconcileReorgs({ supabase }).catch((e) => logger.warn?.("reorg reconcile:", e.message));
+        await accrueDailyLockedCoinGrowth({ supabase }).catch((e) => logger.warn?.("7-level growth:", e.message));
       }
       n += 1;
     } catch (e) {

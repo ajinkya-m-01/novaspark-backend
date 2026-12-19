@@ -17,6 +17,7 @@ import adminReferralsRouter from "./admin/referrals.js";
 import adminPurchasesRouter from "./admin/purchases.js";
 import adminAllocationsRouter from "./admin/allocations.js";
 import adminPayoutsRouter from "./admin/payouts.js";
+import adminSevenLevelIncomeRouter from "./admin/seven-level-income.js";
 
 const router = Router();
 router.use(requireAuth, requireStaff);
@@ -38,5 +39,6 @@ router.use("/referrals", adminReferralsRouter);
 router.use("/purchases", adminPurchasesRouter);
 router.use("/allocations", adminAllocationsRouter);
 router.use("/payouts", adminPayoutsRouter);
+router.use("/seven-level-income", adminSevenLevelIncomeRouter);
 
 export default router;

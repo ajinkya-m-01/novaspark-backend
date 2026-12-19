@@ -13,6 +13,11 @@ import {
 } from "./_helpers.js";
 
 const router = Router();
+
+// Columns read from public.staking_positions for the admin list. `reward_rate` is the per-position
+// column; `reward_rate_bps` exists only on staking_config. Exported so tests can check it against the schema.
+export const STAKING_POSITION_SELECT =
+  "id, user_id, amount, lock_days, reward_rate, earned, status, started_at, unlocks_at, created_at, profiles(display_name, email)";
 const limiter = adminLimiter(60);
 
 const updateConfigSchema = z.object({
@@ -178,10 +183,7 @@ router.get("/positions", limiter, requirePermission("staking:read"), async (req,
   try {
     let query = supabase
       .from("staking_positions")
-      .select(
-        "id, user_id, amount, lock_days, reward_rate_bps, earned, status, started_at, unlocks_at, created_at, profiles(display_name, email)",
-        { count: "exact" },
-      )
+      .select(STAKING_POSITION_SELECT, { count: "exact" })
       .order("created_at", { ascending: false })
       .range(offset, offset + limit - 1);
 

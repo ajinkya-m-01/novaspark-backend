@@ -7,8 +7,10 @@ import { config } from "../config.js";
 import { requireAuth } from "../middleware/auth.js";
 
 import { route, validate, checked, idParams, pagination, userLimiter, getUserBalance } from "../lib/user-panel.js";
-import { sum, units } from "../lib/amounts.js";
-import { isTreasuryConfigured, isTxHashAlreadyUsed, verifyTokenTransfer } from "../lib/blockchain.js";
+import { decimal, sum, units } from "../lib/amounts.js";
+import { notifyUser } from "../lib/notify.js";
+import { loadCompensationState, summarizeCompensation } from "../lib/seven-level-flags.js";
+import { isTokenConfigured, isTreasuryConfigured, isTxHashAlreadyUsed, verifyTokenTransfer } from "../lib/blockchain.js";
 const router = Router();
 router.use(requireAuth);
 
@@ -198,6 +200,18 @@ const depositVerifySchema = z.object({
   symbol: z.string().trim().min(1).max(20).default("TOKEN"),
 }).strict();
 
+router.get("/wallets/deposit-config", route(async (_req, res) => {
+  const configured = isTreasuryConfigured() && isTokenConfigured();
+  res.json({
+    ok: true,
+    configured,
+    chainId: config.CHAIN_ID,
+    tokenAddress: configured ? config.TOKEN_CONTRACT_ADDRESS : null,
+    depositAddress: configured ? config.TREASURY_WALLET_ADDRESS : null,
+    confirmationsRequired: config.CONFIRMATIONS_REQUIRED,
+  });
+}));
+
 router.post("/wallets/deposit-verify", route(async (req, res) => {
   const { txHash, walletAddress, chainId, symbol } = validate(depositVerifySchema, req.body);
   if (!isTreasuryConfigured()) {
@@ -249,6 +263,14 @@ router.post("/wallets/deposit-verify", route(async (req, res) => {
     }
     throw ledgerErr;
   }
+
+  await notifyUser(supabase, {
+    userId: req.user.id,
+    title: "Deposit credited",
+    message: `Your on-chain deposit of ${amountFormatted} ${symbol} was verified and credited to your balance.`,
+    type: "transaction",
+    link: "/wallet",
+  });
 
   return res.status(201).json({
     ok: true,
@@ -534,16 +556,22 @@ const SEVEN_LEVEL_CAPS = [
 
 // ─── GET /api/user/referrals/team-overview ────────────────────────────────────
 router.get("/referrals/team-overview", panelLimiter, route(async (req, res) => {
-  const [{ data: nodes }, { data: defs }] = await Promise.all([
+  const [{ data: nodes }, { data: defs }, { data: memberState }] = await Promise.all([
     supabase
       .from("team_hierarchy_nodes")
       .select("level, relationship_type")
       .eq("root_user_id", req.user.id)
-      .then(checked),
+      .then((r) => (r.error ? { data: [] } : r)),
     supabase
       .from("seven_level_definitions")
-      .select("level, name, max_members, compensation_enabled, review_status")
+      .select("level, name, max_members, proposed_fee_usd, collected_usd, upgrade_usd, donation_usd, income_usd, coin_reward, coin_lock, cash_income_usd, lock_percent, compensation_enabled, review_status")
       .order("level", { ascending: true })
+      .then((r) => (r.error ? { data: null } : r)),
+    supabase
+      .from("seven_level_members")
+      .select("*")
+      .eq("user_id", req.user.id)
+      .maybeSingle()
       .then((r) => (r.error ? { data: null } : r)),
   ]);
 
@@ -561,15 +589,25 @@ router.get("/referrals/team-overview", panelLimiter, route(async (req, res) => {
     name: c.name,
     max_members: c.maxMembers,
     compensation_enabled: false,
-    review_status: "blocked_pending_legal_and_math_review",
+    review_status: "unavailable",
   }))).map((d) => ({
     level: d.level,
     name: d.name,
     maxMembers: d.max_members,
     currentMembers: countsByLevel.get(d.level) ?? 0,
-    compensationEnabled: false,
-    reviewStatus: d.review_status ?? "blocked_pending_legal_and_math_review",
+    feeEachUsd: Number(d.proposed_fee_usd ?? 0),
+    collectedUsd: Number(d.collected_usd ?? 0),
+    upgradeUsd: Number(d.upgrade_usd ?? 0),
+    donationUsd: Number(d.donation_usd ?? 0),
+    incomeUsd: Number(d.income_usd ?? 0),
+    coinReward: Number(d.coin_reward ?? 0),
+    coinLock: Number(d.coin_lock ?? 0),
+    cashIncomeUsd: Number(d.cash_income_usd ?? 0),
+    lockPercent: Number(d.lock_percent ?? 0),
+    compensationEnabled: d.compensation_enabled === true,
+    reviewStatus: d.review_status ?? "unavailable",
   }));
+  const compensation = summarizeCompensation(defs?.length ? defs : []);
 
   return res.json({
     ok: true,
@@ -577,7 +615,8 @@ router.get("/referrals/team-overview", panelLimiter, route(async (req, res) => {
     totalMembers: directCount + indirectCount,
     directCount,
     indirectCount,
-    financialEntitlementsEnabled: false,
+    financialEntitlementsEnabled: compensation.anyEnabled,
+    member: memberState ?? null,
     levels,
   });
 }));
@@ -604,7 +643,18 @@ router.get("/referrals/team-tree", panelLimiter, route(async (req, res) => {
   if (level) query = query.eq("level", level);
   if (relationship) query = query.eq("relationship_type", relationship);
 
-  const { data: nodes, count } = checked(await query);
+  const { data: nodes, count, error: nodesErr } = await query;
+  if (nodesErr) {
+    if (nodesErr.code === "42P01" || nodesErr.code === "PGRST205" || /does not exist|schema cache/i.test(nodesErr.message ?? "")) {
+      return res.json({
+        ok: true,
+        members: [],
+        financialEntitlementsEnabled: false,
+        pagination: { page, limit, total: 0, totalPages: 0 },
+      });
+    }
+    checked({ error: nodesErr });
+  }
   const memberIds = (nodes ?? []).map((n) => n.member_user_id).filter(Boolean);
 
   const profileMap = new Map();
@@ -640,7 +690,7 @@ router.get("/referrals/team-tree", panelLimiter, route(async (req, res) => {
   return res.json({
     ok: true,
     members,
-    financialEntitlementsEnabled: false,
+    financialEntitlementsEnabled: (await loadCompensationState(supabase)).anyEnabled,
     pagination: { page, limit, total, totalPages: Math.ceil(total / limit) },
   });
 }));
@@ -648,6 +698,53 @@ router.get("/referrals/team-tree", panelLimiter, route(async (req, res) => {
 const bindReferralSchema = z.object({
   referralCode: z.string().trim().regex(/^[A-Za-z0-9-]{4,16}$/, "Invalid referral code"),
 }).strict();
+
+// ─── 7-level income ledger (member view, read-only) ───────────────────────────
+// Record-only: shows calculated income and its review status. Nothing here pays out.
+const INCOME_STATUSES = ["pending", "approved", "rejected", "blocked"];
+const incomeListSchema = z.object({
+  ...pagination,
+  status: z.enum(INCOME_STATUSES).optional(),
+  level: z.coerce.number().int().min(1).max(7).optional(),
+}).strict();
+
+router.get("/seven-level/income-summary", panelLimiter, route(async (req, res) => {
+  validate(z.object({}).strict(), req.query);
+  const { data } = checked(await supabase.rpc("seven_level_income_summary", { p_member: req.user.id }));
+  const byStatus = Object.fromEntries(INCOME_STATUSES.map((s) => [s, { count: 0, totalUsd: "0.0000" }]));
+  let total = 0n;
+  for (const row of data ?? []) {
+    byStatus[row.status] = { count: Number(row.entry_count), totalUsd: decimal(units(row.total_usd), 4) };
+    total += units(row.total_usd);
+  }
+  res.json({
+    ok: true,
+    byStatus,
+    totalRecordedUsd: decimal(total, 4),
+    payoutReleaseEnabled: false,
+    note: "Income is recorded for review only. Approval and payouts are disabled.",
+  });
+}));
+
+router.get("/seven-level/income-ledger", panelLimiter, route(async (req, res) => {
+  const { page, limit, status, level } = validate(incomeListSchema, req.query);
+  const offset = (page - 1) * limit;
+  let query = supabase
+    .from("seven_level_income_ledger")
+    .select("id, level, amount_usd, status, status_reason, created_at, reviewed_at", { count: "exact" })
+    .eq("member_user_id", req.user.id)
+    .order("created_at", { ascending: false })
+    .range(offset, offset + limit - 1);
+  if (status) query = query.eq("status", status);
+  if (level) query = query.eq("level", level);
+  const { data, count } = checked(await query);
+  const total = count ?? 0;
+  res.json({
+    ok: true,
+    entries: data ?? [],
+    pagination: { page, limit, total, totalPages: Math.ceil(total / limit) },
+  });
+}));
 
 router.post("/referrals/bind", panelLimiter, route(async (req, res) => {
   const { referralCode } = validate(bindReferralSchema, req.body);

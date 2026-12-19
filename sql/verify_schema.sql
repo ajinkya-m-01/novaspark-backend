@@ -179,7 +179,7 @@ WHERE table_schema = 'public'
     (table_name = 'profiles' AND privilege_type IN ('INSERT', 'UPDATE'))
     OR (table_name = 'notifications' AND privilege_type = 'INSERT')
     OR (table_name = 'wallets' AND privilege_type = 'INSERT')
-    OR (table_name IN ('audit_logs', 'admin_audit_log', 'email_otps', 'membership_history', 'payment_verifications', 'membership_upgrade_requests', 'donations', 'token_supply_snapshots', 'donation_beneficiaries', 'seven_level_definitions', 'seven_level_rule_reviews', 'team_hierarchy_nodes', 'reward_pools', 'reward_pool_transactions', 'financial_controls', 'used_tx_hashes', 'idempotency_records', 'financial_events', 'presale_settings', 'token_purchases', 'token_allocations', 'vesting_schedules', 'vesting_release_events', 'token_transfers', 'background_jobs', 'blockchain_events', 'reserve_snapshots', 'financial_reconciliation_runs') AND privilege_type IN ('INSERT', 'UPDATE', 'DELETE'))
+    OR (table_name IN ('audit_logs', 'admin_audit_log', 'email_otps', 'membership_history', 'payment_verifications', 'membership_upgrade_requests', 'donations', 'token_supply_snapshots', 'donation_beneficiaries', 'seven_level_definitions', 'seven_level_rule_reviews', 'team_hierarchy_nodes', 'seven_level_coin_supply', 'seven_level_members', 'seven_level_distributions', 'reward_pools', 'reward_pool_transactions', 'financial_controls', 'used_tx_hashes', 'idempotency_records', 'financial_events', 'presale_settings', 'token_purchases', 'token_allocations', 'vesting_schedules', 'vesting_release_events', 'token_transfers', 'background_jobs', 'blockchain_events', 'reserve_snapshots', 'financial_reconciliation_runs') AND privilege_type IN ('INSERT', 'UPDATE', 'DELETE'))
   )
 ORDER BY tablename, source;
 
